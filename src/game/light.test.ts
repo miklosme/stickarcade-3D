@@ -14,7 +14,7 @@ import {
   treeShade,
   treeShadeUv,
 } from './light';
-import { art, Batch, litColourPages, normalPages, ui } from './render';
+import { art, Batch, litColourPages, normalPages, overlays, ui } from './render';
 import { Scoreboard } from './scores';
 import {
   BUSHES_RATE,
@@ -186,7 +186,8 @@ describe('glow lights', () => {
 });
 
 describe('the lit material of the sprite batch', () => {
-  const base = assets.pages.length + stageNames.length + 1 + art.pages.length + ui.pages.length;
+  const base =
+    assets.pages.length + stageNames.length + 1 + art.pages.length + ui.pages.length + overlays.pages.length;
   const wheel = () => stageBack(0, VIEW_WIDTH, 30).find((d) => d.name === 'wheel')!;
   const draw = (batch: Batch) => {
     batch.begin();

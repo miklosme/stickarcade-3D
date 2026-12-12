@@ -40,7 +40,9 @@ uniform int uCount;
 uniform int uTierSplit;
 uniform vec4 uBlobPos[${MAX_BLOBS}]; // xyz = center, w = cos(angle)
 uniform vec4 uBlobRad[${MAX_BLOBS}]; // xyz = semi-axes, w = sin(angle)
+uniform vec3 uBlobInvR[${MAX_BLOBS}]; // 1.0 / semi-axes
 uniform vec3 uBlend;                 // x = mainBlend, y = dropBlend, z = budBlend
+uniform vec2 uZBounds;               // x = zStart, y = maxDist
 uniform mat3 uNormalMat;
 varying vec2 vInkLocal;
 
@@ -62,15 +64,18 @@ float smax(float a, float b, float k) {
 }
 
 // Signed distance to a Z-rotated ellipsoid (IQ gradient-normalized approximation).
-float sdBlob(vec3 p, vec4 posCos, vec4 radSin) {
+float sdBlob(vec3 p, vec4 posCos, vec4 radSin, vec3 invR) {
   vec3 q = p - posCos.xyz;
   float c = posCos.w;
   float s = radSin.w;
   vec3 local = vec3(c * q.x + s * q.y, -s * q.x + c * q.y, q.z);
-  vec3 r = radSin.xyz;
-  float k0 = length(local / r);
-  if (k0 < 1e-4) return -min(r.x, min(r.y, r.z));
-  float k1 = length(local / (r * r));
+  vec3 scaled = local * invR;
+  float k0 = length(scaled);
+  if (k0 < 1e-4) {
+    vec3 r = radSin.xyz;
+    return -min(r.x, min(r.y, r.z));
+  }
+  float k1 = length(scaled * invR);
   return k0 * (k0 - 1.0) / max(k1, 1e-5);
 }
 
@@ -79,7 +84,7 @@ float mapInk(vec3 p) {
   float dDrop = 1e5;
   for (int i = 0; i < ${MAX_BLOBS}; i++) {
     if (i >= uCount) break;
-    float d = sdBlob(p, uBlobPos[i], uBlobRad[i]);
+    float d = sdBlob(p, uBlobPos[i], uBlobRad[i], uBlobInvR[i]);
     if (i < uTierSplit) {
       dMain = smin(dMain, d, uBlend.x);
     } else {
@@ -125,7 +130,7 @@ vec3 inkNormal = vec3(0.0, 0.0, 1.0);
   if (xyBound > max(uBlend.x, uBlend.z) * 0.55 + pxSize * 2.0) discard;
 
   // Orthographic ray along -Z in model space.
-  float zStart = 28.0;
+  float zStart = uZBounds.x;
   float t = 0.0;
   float minD = 1e5;
   float minT = 0.0;
@@ -143,7 +148,7 @@ vec3 inkNormal = vec3(0.0, 0.0, 1.0);
       break;
     }
     t += max(d * 0.85, 0.08);
-    if (t > 56.0) break;
+    if (t > uZBounds.y) break;
   }
 
   float hitT = t;
@@ -178,7 +183,9 @@ export class BeanInkRenderer {
   private baseColor: THREE.Color;
   private blobPos: THREE.Vector4[];
   private blobRad: THREE.Vector4[];
+  private blobInvR: THREE.Vector3[];
   private blendUniform = new THREE.Vector3();
+  private zBounds = new THREE.Vector2(28, 56);
   private normalMat = new THREE.Matrix3();
   private rect = new THREE.Vector4();
   private uniforms: Record<'uCount' | 'uTierSplit', { value: number }> & Record<string, THREE.IUniform>;
@@ -190,6 +197,7 @@ export class BeanInkRenderer {
   constructor(prepareMaterial: (material: THREE.MeshStandardMaterial) => void) {
     this.blobPos = Array.from({ length: MAX_BLOBS }, () => new THREE.Vector4());
     this.blobRad = Array.from({ length: MAX_BLOBS }, () => new THREE.Vector4());
+    this.blobInvR = Array.from({ length: MAX_BLOBS }, () => new THREE.Vector3(1, 1, 1));
     // A unit square: `uRect` stretches it over the ink of the frame being drawn.
     this.geometry = new THREE.PlaneGeometry(1, 1);
     this.uniforms = {
@@ -197,7 +205,9 @@ export class BeanInkRenderer {
       uTierSplit: { value: 0 },
       uBlobPos: { value: this.blobPos },
       uBlobRad: { value: this.blobRad },
+      uBlobInvR: { value: this.blobInvR },
       uBlend: { value: this.blendUniform },
+      uZBounds: { value: this.zBounds },
       uNormalMat: { value: this.normalMat },
       uRect: { value: this.rect },
     };
@@ -251,19 +261,24 @@ export class BeanInkRenderer {
     let tier0 = 0;
     let minX = Infinity;
     let minY = Infinity;
+    let minZ = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const tier of [0, 1] as const) {
+    let maxZ = -Infinity;
+    for (let tier = 0; tier <= 1; tier++) {
       for (const b of field.blobs) {
         if (b.tier !== tier || b.radius.x <= 0.1 || b.radius.y <= 0.1 || b.radius.z <= 0.1) continue;
         this.blobPos[idx]!.set(b.position.x, b.position.y, b.position.z, Math.cos(b.angle));
         this.blobRad[idx]!.set(b.radius.x, b.radius.y, b.radius.z, Math.sin(b.angle));
+        this.blobInvR[idx]!.set(1 / b.radius.x, 1 / b.radius.y, 1 / b.radius.z);
         idx++;
         const reach = Math.max(b.radius.x, b.radius.y);
         minX = Math.min(minX, b.position.x - reach);
         maxX = Math.max(maxX, b.position.x + reach);
         minY = Math.min(minY, b.position.y - reach);
         maxY = Math.max(maxY, b.position.y + reach);
+        minZ = Math.min(minZ, b.position.z - b.radius.z);
+        maxZ = Math.max(maxZ, b.position.z + b.radius.z);
       }
       if (tier === 0) tier0 = idx;
     }
@@ -272,6 +287,9 @@ export class BeanInkRenderer {
     // Room for the smooth union's swell between blobs and for the anti-aliased edge.
     const margin = Math.max(field.mainBlend, field.budBlend) * 0.55 + EDGE_MARGIN;
     this.rect.set(minX - margin, minY - margin, maxX - minX + 2 * margin, maxY - minY + 2 * margin);
+    const zStart = Math.min(28, maxZ + margin);
+    const zEnd = Math.max(-28, minZ - margin);
+    this.zBounds.set(zStart, Math.max(1, zStart - zEnd));
 
     this.uniforms.uCount.value = count;
     this.uniforms.uTierSplit.value = tier0;

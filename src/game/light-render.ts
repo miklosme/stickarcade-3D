@@ -84,7 +84,7 @@ uniform float reach;
 uniform vec2 sun;
 uniform vec2 size;
 uniform vec2 middle; // the middle of the lens, game px
-uniform float turn;  // the star's angle
+uniform vec2 turnCS; // cos(turn), sin(turn) for the star's angle
 uniform vec4 sky; // strength, night, menu, moon
 uniform vec2 drift; // parallax and elapsed seconds
 uniform vec2 fanAxis;
@@ -157,38 +157,56 @@ void main(){
   // a point. They are part of the sun: what stands in front of the sun stands in front of them,
   // and they are gone before the last of the disc is.
   float rays=0.;
-  for(int i=0;i<8;i++){
-    float a=turn+float(i)*.7854;
-    vec2 u=vec2(cos(a),sin(a));
-    float along=dot(d,u), across=d.x*u.y-d.y*u.x;
-    bool big=i==0||i==2||i==4||i==6;
-    float rayLength=(big?${FLARE.rays.long.toFixed(1)}:${FLARE.rays.short.toFixed(1)})*mix(.55,1.,seen);
-    float taper=clamp(1.-along/rayLength,0.,1.);
-    float wide=${FLARE.rays.width.toFixed(1)}*taper+.6;
-    rays+=step(0.,along)*exp(-across*across/(wide*wide))*taper*sqrt(taper)*(big?1.:.5);
+  float starMask=smoothstep(.1,.8,seen);
+  if(starMask>0. && clear>0.001){
+    float ct=turnCS.x, st=turnCS.y;
+    float d1c=(ct-st)*.70710678, d1s=(ct+st)*.70710678;
+    float d2c=(-ct-st)*.70710678, d2s=(ct-st)*.70710678;
+    float longLen=${FLARE.rays.long.toFixed(1)}*mix(.55,1.,seen);
+    float shortLen=${FLARE.rays.short.toFixed(1)}*mix(.55,1.,seen);
+    vec2 dirs[8];
+    dirs[0]=vec2(ct,st);     dirs[1]=vec2(d1c,d1s);
+    dirs[2]=vec2(-st,ct);    dirs[3]=vec2(d2c,d2s);
+    dirs[4]=vec2(-ct,-st);   dirs[5]=vec2(-d1c,-d1s);
+    dirs[6]=vec2(st,-ct);    dirs[7]=vec2(-d2c,-d2s);
+    for(int i=0;i<8;i++){
+      vec2 u=dirs[i];
+      float along=dot(d,u);
+      if(along>0.){
+        bool big=i==0||i==2||i==4||i==6;
+        float rayLength=big?longLen:shortLen;
+        if(along<rayLength){
+          float across=d.x*u.y-d.y*u.x;
+          float taper=1.-along/rayLength;
+          float wide=${FLARE.rays.width.toFixed(1)}*taper+.6;
+          rays+=exp(-across*across/(wide*wide))*taper*sqrt(taper)*(big?1.:.5);
+        }
+      }
+    }
+    c+=vec3(${FLARE.star.join(',')})*min(rays,1.4)*clear*starMask;
   }
-
-  c+=vec3(${FLARE.star.join(',')})*min(rays,1.4)*clear*smoothstep(.1,.8,seen);
-  // the ghosts need most of the sun
+  // the ghosts need most of the sun (skipped on title screen where mix(c,title,1.) discards them)
   float ghost=.72*smoothstep(.25,.95,seen);
-  vec2 axis=middle-sun;
-  ${FLARE.ghosts
-    .map(
-      (g) => `{
-    float gr=length(p-(sun+axis*${g.at.toFixed(2)}))/${g.radius.toFixed(1)};
-    float shape=${
-      g.ring
-        ? `(1.-smoothstep(0.,.16,abs(gr-.86)))+.25*(1.-smoothstep(.7,1.,gr))`
-        : `(1.-smoothstep(.72,1.,gr))*(.45+.55*gr*gr)`
-    };
-    c+=vec3(${g.colour.join(',')})*shape*ghost;
-  }`,
-    )
-    .join('\n  ')}
+  if(ghost>0. && sky.z<1.){
+    vec2 axis=middle-sun;
+    ${FLARE.ghosts
+      .map(
+        (g) => `{
+      float gr=length(p-(sun+axis*${g.at.toFixed(2)}))/${g.radius.toFixed(1)};
+      float shape=${
+        g.ring
+          ? `(1.-smoothstep(0.,.16,abs(gr-.86)))+.25*(1.-smoothstep(.7,1.,gr))`
+          : `(1.-smoothstep(.72,1.,gr))*(.45+.55*gr*gr)`
+      };
+      c+=vec3(${g.colour.join(',')})*shape*ghost;
+    }`,
+      )
+      .join('\n    ')}
+  }
   if(sky.z>0.){
     vec3 title=vec3(.36,.32,.2)*slit*path*exp(-r/230.)*.48
         +vec3(.24,.21,.14)*exp(-pow(r/62.,1.3))*smoothstep(0.,.55,seen)
-        +vec3(.5,.47,.36)*min(rays,1.4)*clear*smoothstep(.1,.8,seen);
+        +vec3(.5,.47,.36)*min(rays,1.4)*clear*starMask;
     c=mix(c,title,sky.z);
   }
   c*=sky.x;
@@ -233,6 +251,8 @@ export class LightRenderer {
   constructor(private mask: Batch) {
     mask.setSilhouette(true);
     this.maskScene.add(mask.mesh);
+    this.maskScene.matrixWorldAutoUpdate = false;
+    this.maskScene.updateMatrixWorld(true);
     const shared = { sun: { value: this.sun }, size: { value: this.size } };
     this.flareMaterial = new THREE.ShaderMaterial({
       vertexShader: flareVertex,
@@ -242,7 +262,7 @@ export class LightRenderer {
         mask: { value: this.maskTarget.texture },
         reach: { value: FLARE.reach },
         middle: { value: new THREE.Vector2() },
-        turn: { value: 0 },
+        turnCS: { value: new THREE.Vector2(1, 0) },
         sky: { value: new THREE.Vector4() },
         drift: { value: new THREE.Vector2() },
         fanAxis: { value: new THREE.Vector2() },
@@ -264,6 +284,8 @@ export class LightRenderer {
       const mesh = new THREE.Mesh(this.quad, material);
       mesh.frustumCulled = false;
       scene.add(mesh);
+      scene.matrixWorldAutoUpdate = false;
+      scene.updateMatrixWorld(true);
     }
   }
 
@@ -275,6 +297,8 @@ export class LightRenderer {
     worldTarget: THREE.WebGLRenderTarget | null,
     sky: Daylight,
   ) {
+    const flareStrength = sky.strength * sky.flare;
+    if (flareStrength <= 0 && sky.night <= 0) return;
     // the occluder mask: every layer in front of the sky, and the ground
     const w = Math.max(4, Math.round(g.width * MASK_SCALE)),
       h = Math.round(HEIGHT * MASK_SCALE);
@@ -284,7 +308,11 @@ export class LightRenderer {
     }
     const b = this.mask;
     b.begin();
-    for (const d of stageBack(g.viewX, g.width, g.windmill).slice(1)) b.stage({ ...d, shadow: undefined });
+    const back = stageBack(g.viewX, g.width, g.windmill);
+    for (let i = 1; i < back.length; i++) {
+      const d = back[i]!;
+      b.stage(d.shadow ? { ...d, shadow: undefined } : d);
+    }
     b.stage(stageGround(g.viewX));
     b.end();
     gl.setRenderTarget(this.maskTarget);
@@ -294,7 +322,7 @@ export class LightRenderer {
 
     this.sun.set(sky.x, sky.y);
     const u = this.flareMaterial.uniforms;
-    u.sky!.value.set(sky.strength * sky.flare, sky.night, sky.menu, Number(sky.moon));
+    u.sky!.value.set(flareStrength, sky.night, sky.menu, Number(sky.moon));
     u.drift!.value.set(g.viewX * 0.58, sky.seconds);
     // Aim the fan back toward the playfield as the sun travels overhead.
     u.fanAxis!.value.set(1, (sky.x / g.width - 0.5) * 5.15).normalize();
@@ -303,8 +331,9 @@ export class LightRenderer {
     // The lens moves a little with the camera, so the ghosts slide and the star turns as the
     // player runs. The sun moves independently on its own arc.
     const pan = g.viewX - (WORLD_WIDTH - g.width) / 2;
-    (this.flareMaterial.uniforms.middle!.value as THREE.Vector2).set(g.width / 2 - pan * 0.07, HEIGHT * 0.5);
-    this.flareMaterial.uniforms.turn!.value = 0.35 + pan * 0.0012;
+    (u.middle!.value as THREE.Vector2).set(g.width / 2 - pan * 0.07, HEIGHT * 0.5);
+    const turn = 0.35 + pan * 0.0012;
+    (u.turnCS!.value as THREE.Vector2).set(Math.cos(turn), Math.sin(turn));
     gl.setRenderTarget(this.flareTarget);
     gl.render(this.flareScene, this.quadCamera);
     gl.setRenderTarget(worldTarget);

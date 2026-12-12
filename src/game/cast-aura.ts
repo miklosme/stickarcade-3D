@@ -68,18 +68,21 @@ void main(){
 }
 `;
 
-// One direction of a Gaussian blur: 17 bilinear taps spread over 2.3 sigmas each way.
+// One direction of a Gaussian blur: 17 symmetric bilinear taps spread over 2.3 sigmas each way.
 const blurFragment = `
 uniform sampler2D map;
 uniform vec2 dir;    // one texel of the source, along the blur
 uniform float sigma; // in texels
 varying vec2 at;
 void main(){
-  float sum=0., w=0.;
-  for(int i=-8;i<=8;i++){
-    float t=float(i)*max(sigma/3.5,.5);
-    float k=exp(-t*t/(2.*sigma*sigma));
-    sum+=texture2D(map,at+dir*t).r*k; w+=k;
+  float stepT=max(sigma/3.5,.5);
+  float inv2s2=-.5/(sigma*sigma);
+  float sum=texture2D(map,at).r, w=1.;
+  for(int i=1;i<=8;i++){
+    float t=float(i)*stepT;
+    float k=exp(t*t*inv2s2);
+    sum+=(texture2D(map,at+dir*t).r+texture2D(map,at-dir*t).r)*k;
+    w+=2.*k;
   }
   gl_FragColor=vec4(sum/w);
 }
@@ -202,16 +205,30 @@ export class CastAura {
     });
     this.mesh = new THREE.Mesh(this.quad, this.gather);
     this.mesh.frustumCulled = false;
+    this.scene.matrixWorldAutoUpdate = false;
     this.scene.add(this.mesh);
   }
 
   private target() {
     return new THREE.WebGLRenderTarget(4, 4, {
+      format: THREE.RedFormat,
       depthBuffer: false,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       generateMipmaps: false,
     });
+  }
+
+  private ensureSize(width: number, height: number) {
+    const w = Math.max(4, Math.round(width / DOWN)),
+      h = Math.max(4, Math.round(height / DOWN));
+    if (this.mask.width !== w || this.mask.height !== h) {
+      this.mask.setSize(w, h);
+      this.temp.setSize(w, h);
+      this.narrow.setSize(w, h);
+      this.wide.setSize(w, h);
+    }
+    return w;
   }
 
   private pass(gl: THREE.WebGLRenderer, material: THREE.ShaderMaterial, to: THREE.WebGLRenderTarget) {
@@ -251,10 +268,7 @@ export class CastAura {
     const immortal = Math.max(0, Math.min(1, aura.immortal)),
       bonus = Math.max(0, Math.min(1, aura.bonus));
     if (immortal <= 0 && bonus <= 0) return;
-    const w = Math.max(4, Math.round(cast.width / DOWN)),
-      h = Math.max(4, Math.round(cast.height / DOWN));
-    for (const t of [this.mask, this.temp, this.narrow, this.wide])
-      if (t.width !== w || t.height !== h) t.setSize(w, h);
+    const w = this.ensureSize(cast.width, cast.height);
     // small texels per game px
     const scale = w / logicalWidth;
 
@@ -264,13 +278,11 @@ export class CastAura {
     // Both auras share the blurs: their sizes are blended by strength, so neither jumps as the
     // other fades out.
     const k = immortal / (immortal + bonus);
-    const look = {
-      narrow: AURA.bonus.narrow + (AURA.immortal.narrow - AURA.bonus.narrow) * k,
-      wide: AURA.bonus.wide + (AURA.immortal.wide - AURA.bonus.wide) * k,
-    };
-    this.blurInto(gl, this.mask, this.narrow, look.narrow * scale);
+    const narrowSigma = AURA.bonus.narrow + (AURA.immortal.narrow - AURA.bonus.narrow) * k;
+    const wideSigma = AURA.bonus.wide + (AURA.immortal.wide - AURA.bonus.wide) * k;
+    this.blurInto(gl, this.mask, this.narrow, narrowSigma * scale);
     // the wide blur on top of the narrow one: their sigmas add as squares
-    this.blurInto(gl, this.narrow, this.wide, Math.sqrt(look.wide ** 2 - look.narrow ** 2) * scale);
+    this.blurInto(gl, this.narrow, this.wide, Math.sqrt(wideSigma * wideSigma - narrowSigma * narrowSigma) * scale);
 
     const u = this.aura.uniforms;
     u.body!.value = cast.texture;
@@ -283,6 +295,8 @@ export class CastAura {
 
   /** Precompile the gather, blur and aura programs against their real render targets. */
   warmup(gl: THREE.WebGLRenderer, worldTarget: THREE.WebGLRenderTarget): Promise<THREE.Object3D>[] {
+    // Pre-size targets at warmup so the first aura frame in play never triggers 4 mid-fight reallocations.
+    this.ensureSize(worldTarget.width, worldTarget.height);
     const prev = this.mesh.material;
     const pending: Promise<THREE.Object3D>[] = [];
     try {

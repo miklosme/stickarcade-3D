@@ -59,11 +59,14 @@ export class GameAudio {
 
   private async decode() {
     const context = this.context;
-    if (!context || !this.bytes) return;
+    const bytes = this.bytes;
+    if (!context || !bytes) return;
     try {
-      const bank = await context.decodeAudioData(this.bytes.slice(0));
+      const bank = await context.decodeAudioData(bytes.slice(0));
       if (this.context !== context) return;
       this.bank = bank;
+      // Release the compressed MP3 buffer once decoded to PCM.
+      this.bytes = undefined;
       // The first button press is usually the gesture that starts decoding.
       const pending = this.pending;
       this.pending = undefined;
@@ -77,6 +80,10 @@ export class GameAudio {
     this.enabled = enabled;
     if (!enabled) this.pending = undefined;
     if (this.output) this.output.gain.value = enabled ? 1 : 0;
+    if (!this.context) return;
+    // Suspend the AudioContext when muted so 7 looping music stems do not burn CPU/battery.
+    if (!enabled) void this.context.suspend().catch(() => {});
+    else if (!this.hidden) void this.context.resume().catch(() => {});
   }
 
   unlock() {
@@ -100,7 +107,9 @@ export class GameAudio {
       void this.decode();
       this.music?.attach(this.context, this.output);
     }
-    void this.context.resume().catch((error) => console.warn('Unable to resume audio', error));
+    if (this.enabled && !this.hidden) {
+      void this.context.resume().catch((error) => console.warn('Unable to resume audio', error));
+    }
   }
 
   play: PlayEffect = (name, gain = 1, rate = 1) => {
@@ -120,10 +129,19 @@ export class GameAudio {
     const source = context.createBufferSource();
     source.buffer = this.bank;
     source.playbackRate.value = rate;
-    const volume = context.createGain();
-    volume.gain.value = gain;
-    source.connect(volume);
-    volume.connect(this.output);
+    if (gain === 1) {
+      source.connect(this.output);
+      source.onended = () => source.disconnect?.();
+    } else {
+      const volume = context.createGain();
+      volume.gain.value = gain;
+      source.connect(volume);
+      volume.connect(this.output);
+      source.onended = () => {
+        source.disconnect?.();
+        volume.disconnect?.();
+      };
+    }
     source.start(now, offset! / 1000, duration! / 1000);
   };
 
@@ -132,7 +150,7 @@ export class GameAudio {
     if (hidden) this.pending = undefined;
     if (!this.context) return;
     if (hidden) void this.context.suspend().catch(() => {});
-    else void this.context.resume().catch(() => {});
+    else if (this.enabled) void this.context.resume().catch(() => {});
   }
 
   dispose() {

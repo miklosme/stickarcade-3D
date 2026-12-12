@@ -86,26 +86,27 @@ async function loadOne(loader: GLTFLoader, id: string, parts: PartUrl[]): Promis
   });
   template.updateWorldMatrix(true, true);
 
-  const rest = prepareModel(template, model.spec);
+  // The game draws the bean's death with BeanInkRenderer, never with the 28 ink spheres the viewer
+  // and animation preview play. Skipping `spec.extra` for the bean avoids cloning 56 hidden nodes
+  // and baking 85 constant tracks per clip.
+  const spec = id === 'models/bean' ? { ...model.spec, extra: undefined } : model.spec;
+  const rest = prepareModel(template, spec);
   if (id === 'models/crate') applyCrateSurface(template);
-  // The game draws the bean's death with BeanInkRenderer, never with the ink spheres the viewer
-  // and the animation preview play. Scaled to nothing they would still be submitted every frame
-  // for every living bean, so the game's template hides them.
   if (id === 'models/bean')
     template.traverse((o) => {
       if (/^ink(Sphere|\d+)$/.test(o.name)) o.visible = false;
     });
   const clips = new Map<string, BakedAnimation>();
   for (const sprite of Object.keys(model.character.rig.animations))
-    clips.set(sprite, bakeAnimation(model.character, rest, sprite, 'flat'));
+    clips.set(sprite, bakeAnimation(model.character, rest, sprite, 'flat', { stepped: true }));
 
   return {
     id,
     template,
-    spec: model.spec,
+    spec,
     clips,
-    groundClip: !!model.spec.extra?.setup?.groundClip,
-    matrixNodes: model.spec.extra?.setup?.matrix ?? [],
+    groundClip: !!spec.extra?.setup?.groundClip,
+    matrixNodes: spec.extra?.setup?.matrix ?? [],
   };
 }
 

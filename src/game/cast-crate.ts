@@ -256,12 +256,20 @@ interface TrackedBox {
  */
 export class PlankVariantTracker {
   private liveBoxes = new Map<number, TrackedBox>();
+  private nextBoxes = new Map<number, TrackedBox>();
+  private livePlankIds = new Set<number>();
+  private newPlanks: PlankTrackActor[] = [];
+  private disappearedBoxes: TrackedBox[] = [];
   private plankVariants = new Map<number, CrateVariantId>();
   private lastNextId = 0;
   private lastTick = 0;
 
   reset(): void {
     this.liveBoxes.clear();
+    this.nextBoxes.clear();
+    this.livePlankIds.clear();
+    this.newPlanks.length = 0;
+    this.disappearedBoxes.length = 0;
     this.plankVariants.clear();
     this.lastNextId = 0;
     this.lastTick = 0;
@@ -275,30 +283,46 @@ export class PlankVariantTracker {
     this.lastNextId = g.nextId;
     this.lastTick = g.tickCount;
 
-    const currBoxes = new Map<number, TrackedBox>();
-    const livePlankIds = new Set<number>();
-    const newPlanks: PlankTrackActor[] = [];
+    const currBoxes = this.nextBoxes;
+    const livePlankIds = this.livePlankIds;
+    const newPlanks = this.newPlanks;
+    const disappearedBoxes = this.disappearedBoxes;
+    currBoxes.clear();
+    livePlankIds.clear();
+    newPlanks.length = 0;
+    disappearedBoxes.length = 0;
 
-    for (const e of g.actors) {
+    for (let i = 0; i < g.actors.length; i++) {
+      const e = g.actors[i]!;
       if (!e.alive) continue;
       if (e.kind === 'box') {
-        currBoxes.set(e.id, {
-          id: e.id,
-          x: e.x,
-          hitX: e.hitX,
-          sx: e.sx,
-          kicked: e.kicked,
-          variant: crateVariantForActor(e.id).variant.id,
-        });
+        const prev = this.liveBoxes.get(e.id);
+        if (prev) {
+          prev.x = e.x;
+          prev.hitX = e.hitX;
+          prev.sx = e.sx;
+          prev.kicked = e.kicked;
+          currBoxes.set(e.id, prev);
+        } else {
+          currBoxes.set(e.id, {
+            id: e.id,
+            x: e.x,
+            hitX: e.hitX,
+            sx: e.sx,
+            kicked: e.kicked,
+            variant: crateVariantForActor(e.id).variant.id,
+          });
+        }
       } else if (e.kind === 'plank') {
         livePlankIds.add(e.id);
         if (!this.plankVariants.has(e.id)) newPlanks.push(e);
       }
     }
 
-    const disappearedBoxes: TrackedBox[] = [];
-    for (const [id, box] of this.liveBoxes) {
-      if (!currBoxes.has(id)) disappearedBoxes.push(box);
+    if (this.liveBoxes.size > 0) {
+      for (const [id, box] of this.liveBoxes) {
+        if (!currBoxes.has(id)) disappearedBoxes.push(box);
+      }
     }
 
     if (newPlanks.length > 0 && disappearedBoxes.length > 0) {
@@ -363,9 +387,12 @@ export class PlankVariantTracker {
       }
     }
 
-    for (const id of this.plankVariants.keys()) {
-      if (!livePlankIds.has(id)) this.plankVariants.delete(id);
+    if (this.plankVariants.size > 0) {
+      for (const id of this.plankVariants.keys()) {
+        if (!livePlankIds.has(id)) this.plankVariants.delete(id);
+      }
     }
+    this.nextBoxes = this.liveBoxes;
     this.liveBoxes = currBoxes;
   }
 
