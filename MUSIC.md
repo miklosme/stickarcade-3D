@@ -154,7 +154,9 @@ the `Game` state: the engine is not changed for music.
 - **The player**, `GameMusic` (`src/game/music.ts`): every stem starts at the same instant and
   loops for good. Nothing restarts between screens; a change is a gain or a filter moving on the
   running loop. It shares the sound effects' audio context and output (`GameAudio`), so the sound
-  button mutes both, and a hidden tab is silent. The stems load in the background; the music fades
+  button mutes both, and a hidden tab is silent. Muting or hiding fades the output over 12 ms
+  and ends active effects before suspension. The pause button keeps its own cue.
+  The stems load in the background and the music fades
   in when they are decoded. If one stem fails to load or decode, there is no music.
 - **The music director**, `MusicDirector` (`src/game/music-director.ts`): each frame it turns the
   `Game` state into a `MusicMix`: an intensity, the two states and a muffle amount.

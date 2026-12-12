@@ -20,6 +20,33 @@ describe('the Stage clock', () => {
     expect(() => runHour(1, 0)).toThrow(RangeError);
   });
 
+  test('lessons and the Nag hold the sky, with no catch-up between lessons', () => {
+    const g = game();
+    const clock = new SkyClock();
+    g.start();
+    const opening = clock.update(g);
+    for (let i = 0; i < HZ; i++) g.tick();
+    expect(clock.update(g)).toEqual(opening);
+    g.tutorial!.move = true;
+    g.tutorial!.alpha = 0;
+    g.tick();
+    const gap = clock.update(g);
+    expect(gap.hour).toBeCloseTo(runHour(1));
+    g.harmless = true;
+    g.tick();
+    expect(clock.update(g)).toEqual(gap);
+    g.score = 3000;
+    g.tick();
+    expect(g.disarmed).toBe(false);
+    expect(g.board.tutorialDone).toBe(false);
+    expect(clock.update(g).hour).toBeCloseTo(runHour(2));
+    g.tutorial!.teaching = g.spawnEnemy('warrior', 800);
+    g.tick();
+    expect(clock.update(g).hour).toBeCloseTo(runHour(2));
+    g.reset();
+    expect(g.tutorialTicks).toBe(0);
+  });
+
   test('the painted disc is the start of play, independent of how long the menu waited', () => {
     const clock = new SkyClock();
     const g = game();

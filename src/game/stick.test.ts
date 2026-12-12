@@ -1,8 +1,5 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  FLICK_SECONDS,
-  FLICK_WINDOW_SECONDS,
-  HINT_SECONDS,
   LEARN_SECONDS,
   NAG_DELAY_SECONDS,
   STICK_FADE_SECONDS,
@@ -94,46 +91,16 @@ describe('ThumbStick', () => {
     expect(s.alpha(30)).toBe(0);
   });
 
-  test('a flick before the stick is learned shows the reminder and starts the count again', () => {
+  test('outside the Nag window even repeated flicks never show a reminder', () => {
     const s = new ThumbStick();
-    run(s, 0, LEARN_SECONDS - 1);
-    expect(s.hintAlpha(10)).toBe(0);
-    run(s, 10, FLICK_SECONDS / 2);
-    expect(s.held).toBe(0);
-    expect(s.hintAlpha(10 + FLICK_SECONDS / 2 + 1)).toBe(1);
-    expect(s.hintAlpha(10 + FLICK_SECONDS / 2 + HINT_SECONDS)).toBeCloseTo(0);
-  });
-
-  test('the stick shows where the thumb let go while the reminder shows', () => {
-    const s = new ThumbStick();
-    s.start(1, 100, 300);
-    s.move(1, 140, 280, 1, 0);
-    s.end(1, 0.2);
-    expect(s.active).toBe(false);
-    expect([s.baseX, s.baseY, s.knobX]).toEqual([s.baseX, 280, s.baseX]);
-    expect(s.alpha(0.2 + 1)).toBe(1);
-    expect(s.alpha(0.2 + HINT_SECONDS)).toBeCloseTo(0);
-    // The reminder appears at once.
-    expect(s.hintAlpha(0.2 + 0.05)).toBeCloseTo(1);
-  });
-
-  test('once learned, one short run is a stop, and two flicks bring the stick back', () => {
-    const s = new ThumbStick();
-    run(s, 0, LEARN_SECONDS);
-    expect(s.learnedAt).not.toBeNull();
+    run(s, 0, 0.2);
+    expect(s.hintAlpha(0.5)).toBe(0);
+    run(s, 1, LEARN_SECONDS);
     run(s, 10, 0.2);
+    run(s, 11, 0.2);
     expect(s.learnedAt).not.toBeNull();
-    expect(s.hintAlpha(10.5)).toBe(0);
-    // A second flick, but long after the first: still a stop.
-    run(s, 10 + FLICK_WINDOW_SECONDS + 1, 0.2);
-    expect(s.learnedAt).not.toBeNull();
-    // Two in a row.
-    run(s, 20, 0.2);
-    run(s, 21, 0.2);
-    expect(s.learnedAt).toBeNull();
-    expect(s.hintAlpha(21.5)).toBe(1);
-    s.start(1, 100, 300);
-    expect(s.alpha(22)).toBe(1);
+    expect(stickFrame(s, 11.5).hint).toBe(0);
+    expect(stickFrame(s, 13).nag).toBe(false);
   });
 
   test('a slide that never ran, a run outside of play, and a lost focus teach nothing', () => {
@@ -145,7 +112,7 @@ describe('ThumbStick', () => {
     s.start(1, 100, 300);
     s.move(1, 130, 300, 1, 2);
     s.clear();
-    expect(s.hintAt).toBe(-Infinity);
+    expect(s.nagAt).toBeNull();
     expect(s.held).toBe(0);
   });
 
@@ -193,21 +160,6 @@ describe('ThumbStick', () => {
     expect(s.hintAlpha(3 + NAG_DELAY_SECONDS + 0.1)).toBe(1);
   });
 
-  test('the tutorial reminder is the Nag; a flick reminder outside the tutorial is not', () => {
-    const s = new ThumbStick();
-    s.start(1, 100, 300);
-    s.move(1, 130, 300, 1, 0);
-    s.end(1, 2, true, true);
-    expect(stickFrame(s, 2 + NAG_DELAY_SECONDS + 0.1, true).nag).toBe(true);
-    const flick = new ThumbStick();
-    flick.start(1, 100, 300);
-    flick.move(1, 130, 300, 1, 0);
-    flick.end(1, 0.2);
-    const frame = stickFrame(flick, 1);
-    expect(frame.hint).toBe(1);
-    expect(frame.nag).toBe(false);
-  });
-
   test('the tutorial reminder goes when the tutorial is over or the game stops', () => {
     const s = new ThumbStick();
     s.start(1, 100, 300);
@@ -227,8 +179,8 @@ describe('ThumbStick', () => {
     const a = stickFrameKey(stickFrame(s, 0));
     s.move(1, 110, 300, 1, 0);
     expect(stickFrameKey(stickFrame(s, 0))).not.toBe(a);
-    s.end(1, 0.1);
-    expect(stickFrameKey(stickFrame(s, 0.2))).not.toBe('');
-    expect(stickFrameKey(stickFrame(s, 0.1 + HINT_SECONDS))).toBe('');
+    s.end(1, 0.1, true, true);
+    expect(stickFrameKey(stickFrame(s, 2, true))).not.toBe('');
+    expect(stickFrameKey(stickFrame(s, 2, false))).toBe('');
   });
 });

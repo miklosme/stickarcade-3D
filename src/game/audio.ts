@@ -31,7 +31,11 @@ export class Takes {
   }
 }
 
+const FADE_SECONDS = 0.012;
+
 export class GameAudio {
+  private suspendTimer?: ReturnType<typeof setTimeout>;
+  private effects = new Set<AudioBufferSourceNode>();
   context: AudioContext | null = null;
   enabled = true;
   private hidden = false;
@@ -77,20 +81,48 @@ export class GameAudio {
   }
 
   setEnabled(enabled: boolean) {
+    if (this.enabled === enabled) return;
     this.enabled = enabled;
-    if (!enabled) this.pending = undefined;
-    if (this.output) this.output.gain.value = enabled ? 1 : 0;
-    if (!this.context) return;
-    // Suspend the AudioContext when muted so 7 looping music stems do not burn CPU/battery.
-    if (!enabled) void this.context.suspend().catch(() => {});
-    else if (!this.hidden) void this.context.resume().catch(() => {});
+    this.syncOutput();
+  }
+
+  setHidden(hidden: boolean) {
+    if (this.hidden === hidden) return;
+    this.hidden = hidden;
+    this.syncOutput();
+  }
+
+  private syncOutput() {
+    clearTimeout(this.suspendTimer);
+    const audible = this.enabled && !this.hidden;
+    if (!audible) this.pending = undefined;
+    const context = this.context;
+    if (!context || !this.output) return;
+    const now = context.currentTime;
+    const gain = this.output.gain;
+    const level = gain.value;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(audible ? 0 : level, now);
+    gain.linearRampToValueAtTime(audible ? 1 : 0, now + FADE_SECONDS);
+    if (audible) {
+      // A phone can freeze the audio clock before the scheduled stops run.
+      for (const effect of this.effects) effect.stop(now);
+      void context.resume().catch(() => {});
+      return;
+    }
+    // End one-shots under the fade so a suspended cue can't finish on return.
+    for (const effect of this.effects) effect.stop(now + FADE_SECONDS);
+    // Give the fade and compressor time to drain before suspending the looping stems.
+    this.suspendTimer = setTimeout(() => {
+      void context.suspend().catch(() => {});
+    }, 35);
   }
 
   unlock() {
     if (!this.context) {
       this.context = new AudioContext();
       this.output = this.context.createGain();
-      this.output.gain.value = this.enabled ? 1 : 0;
+      this.output.gain.value = this.enabled && !this.hidden ? 1 : 0;
       // Catch loud transients when several hits, a crate and music coincide.
       const limiter = this.context.createDynamicsCompressor();
       limiter.threshold.value = -7;
@@ -129,31 +161,24 @@ export class GameAudio {
     const source = context.createBufferSource();
     source.buffer = this.bank;
     source.playbackRate.value = rate;
-    if (gain === 1) {
-      source.connect(this.output);
-      source.onended = () => source.disconnect?.();
-    } else {
-      const volume = context.createGain();
+    const volume = gain === 1 ? null : context.createGain();
+    if (volume) {
       volume.gain.value = gain;
-      source.connect(volume);
       volume.connect(this.output);
-      source.onended = () => {
-        source.disconnect?.();
-        volume.disconnect?.();
-      };
     }
+    source.connect(volume ?? this.output);
+    this.effects.add(source);
+    source.onended = () => {
+      this.effects.delete(source);
+      source.disconnect();
+      volume?.disconnect();
+    };
     source.start(now, offset! / 1000, duration! / 1000);
   };
 
-  setHidden(hidden: boolean) {
-    this.hidden = hidden;
-    if (hidden) this.pending = undefined;
-    if (!this.context) return;
-    if (hidden) void this.context.suspend().catch(() => {});
-    else if (this.enabled) void this.context.resume().catch(() => {});
-  }
-
   dispose() {
+    clearTimeout(this.suspendTimer);
+    this.effects.clear();
     this.music?.detach();
     void this.context?.close();
     this.context = null;

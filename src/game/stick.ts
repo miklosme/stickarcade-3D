@@ -9,12 +9,9 @@
 // after a short slide back, before the knob would cross the middle).
 //
 // It teaches, then gets out of the way. Once the player has run with the thumb held down for
-// LEARN_SECONDS in all, it fades out and stays hidden. A run let go of within FLICK_SECONDS is a
-// flick, the mistake playtesters made: before the stick is learned, each flick shows the reminder
-// "HOLD YOUR THUMB DOWN / TO KEEP RUNNING". After it, a single short run is taken as a deliberate
-// stop, and FLICKS_TO_FORGET flicks within FLICK_WINDOW_SECONDS show the reminder.
+// LEARN_SECONDS in all, it fades out and stays hidden. Short flicks don't count towards learning.
 //
-// A tutorial run is stricter: any running thumb let go of and not back within NAG_DELAY_SECONDS
+// Only during the tutorial below 3,000 points, lifting the running thumb for NAG_DELAY_SECONDS
 // brings the reminder, and it stays until the thumb is down again. This is the Nag: it takes the
 // tutorial banner's place, and the stickman's punches and kicks hit nothing while it shows
 // (`Game.harmless`), so the tutorial goes on only with the thumb back down.
@@ -31,17 +28,11 @@ export const STICK_MIN_OFFSET = 18;
 export const LEARN_SECONDS = 6;
 /** A run let go of sooner than this is a flick. */
 export const FLICK_SECONDS = 0.5;
-/** Flicks, within FLICK_WINDOW_SECONDS, that bring a hidden stick back. */
-export const FLICKS_TO_FORGET = 2;
-export const FLICK_WINDOW_SECONDS = 4;
 /** How long the stick takes to fade out once learned. */
 export const STICK_FADE_SECONDS = 0.4;
-/** How long the reminder shows, fades included. */
-export const HINT_SECONDS = 2.6;
 const HINT_FADE_IN = 0.05;
 /** In a tutorial run, how long a running thumb may stay up before the reminder shows. */
 export const NAG_DELAY_SECONDS = 1;
-const HINT_FADE_OUT = 0.5;
 
 export class ThumbStick {
   /** The pointer that holds the stick, or null while no thumb is down. */
@@ -55,10 +46,6 @@ export class ThumbStick {
   runStart: number | null = null;
   /** When the stick was learned, or null while it is not. */
   learnedAt: number | null = null;
-  /** Flicks since the stick was learned, by time. */
-  flicks: number[] = [];
-  /** When the reminder last appeared. */
-  hintAt = -Infinity;
   /** In a tutorial run: when the reminder shows unless the thumb is back, or null. */
   nagAt: number | null = null;
   private nagShown = false;
@@ -91,46 +78,24 @@ export class ThumbStick {
 
   /**
    * The thumb lifts at time `now`. `counts` is false when the game was not being played (dead,
-   * paused): such a run teaches nothing. `tutorial`: this is a tutorial run.
+   * paused): such a run teaches nothing. `canNag`: the Nag is allowed.
    */
-  end(pointer: number, now: number, counts = true, tutorial = false) {
+  end(pointer: number, now: number, counts = true, canNag = false) {
     if (pointer !== this.pointer) return;
     this.pointer = null;
     const start = this.runStart;
     this.runStart = null;
     if (start === null || !counts) return;
     const ran = now - start;
-    if (tutorial) {
-      if (ran >= FLICK_SECONDS) this.held += ran;
-      this.nagAt = now + NAG_DELAY_SECONDS;
-      this.nagShown = false;
-      this.knobX = this.baseX;
-      return;
-    }
     if (ran >= FLICK_SECONDS) {
       this.held += ran;
       this.learn(now);
-      return;
     }
-    if (this.learnedAt === null) {
-      this.remind(now);
-      return;
+    if (canNag) {
+      this.nagAt = now + NAG_DELAY_SECONDS;
+      this.nagShown = false;
+      this.knobX = this.baseX;
     }
-    this.flicks = [...this.flicks.filter((t) => now - t < FLICK_WINDOW_SECONDS), now];
-    if (this.flicks.length >= FLICKS_TO_FORGET) this.remind(now);
-  }
-
-  /**
-   * The reminder shows, and the stick comes back with it: it shows where the thumb let go, with
-   * the knob back in the middle, until the thumb comes down again; and the count that hides it
-   * starts again.
-   */
-  private remind(now: number) {
-    this.hintAt = now;
-    this.learnedAt = null;
-    this.held = 0;
-    this.flicks = [];
-    this.knobX = this.baseX;
   }
 
   /** The thumb is let go of without a decision (focus lost, tab hidden): nothing is learned. */
@@ -141,19 +106,18 @@ export class ThumbStick {
   }
 
   /**
-   * Called each frame. `tutorial`: a tutorial run is being played; when it is not (the tutorial is
-   * over, the game paused or lost), the tutorial's reminder goes. When the reminder shows, the
+   * Called each frame. When the Nag is no longer allowed, cancel it even if the thumb is still
+   * up. When the reminder shows, the
    * stick comes back with it. `running`: the stickman runs from touch input, which starts the
    * run's time even when the thumb holds still (a slide made before he was on screen).
    */
-  update(now: number, tutorial: boolean, running = false) {
+  update(now: number, canNag: boolean, running = false) {
     if (running && this.active && this.runStart === null) this.runStart = now;
-    if (!tutorial) this.nagAt = null;
+    if (!canNag) this.nagAt = null;
     if (this.nagAt === null || this.nagShown || this.active || now < this.nagAt) return;
     this.nagShown = true;
     this.learnedAt = null;
     this.held = 0;
-    this.flicks = [];
   }
 
   private learn(now: number) {
@@ -180,10 +144,7 @@ export class ThumbStick {
 
   /** The reminder's opacity at time `now`. */
   hintAlpha(now: number) {
-    if (this.nagging(now)) return Math.min(1, (now - this.nagAt!) / HINT_FADE_IN);
-    const t = now - this.hintAt;
-    if (t < 0 || t >= HINT_SECONDS) return 0;
-    return Math.min(1, t / HINT_FADE_IN, (HINT_SECONDS - t) / HINT_FADE_OUT);
+    return this.nagging(now) ? Math.min(1, (now - this.nagAt!) / HINT_FADE_IN) : 0;
   }
 }
 
@@ -202,9 +163,9 @@ export interface StickFrame {
   nag: boolean;
 }
 
-/** `tutorial`, `running`: see `ThumbStick.update`. */
-export function stickFrame(stick: ThumbStick, now: number, tutorial = false, running = false): StickFrame {
-  stick.update(now, tutorial, running);
+/** `canNag`, `running`: see `ThumbStick.update`. */
+export function stickFrame(stick: ThumbStick, now: number, canNag = false, running = false): StickFrame {
+  stick.update(now, canNag, running);
   return {
     active: stick.active,
     baseX: stick.baseX,

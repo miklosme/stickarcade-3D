@@ -143,6 +143,8 @@ export class Game {
   shakeDirection = 1;
   windmill = 0;
   tickCount = 0;
+  /** Time with a lesson or Nag on screen, excluded from the sky clock only. */
+  tutorialTicks = 0;
   deathTicks = 0;
   grayscale = 0;
   menuAlpha = 1;
@@ -156,8 +158,8 @@ export class Game {
   tutorial: Tutorial | null = null;
   /**
    * Set from the touch input before each frame: the player let go of the running thumb and the
-   * reminder asks for it back (the Nag, `src/game/stick.ts`). In a tutorial run that has not
-   * finished the tutorial (`inTutorial`), the stickman's punches and kicks then hit nothing.
+   * reminder asks for it back (the Nag, `src/game/stick.ts`). In a tutorial run below
+   * the reminder cutoff, the stickman's punches and kicks then hit nothing.
    */
   harmless = false;
   sounds: string[] = [];
@@ -218,7 +220,7 @@ export class Game {
     this.popGap = 100;
     this.camera = this.viewX = WORLD_WIDTH / 2 - Math.floor(this.width / 2);
     this.shake = 0;
-    this.windmill = this.tickCount = this.deathTicks = this.grayscale = 0;
+    this.windmill = this.tutorialTicks = this.tickCount = this.deathTicks = this.grayscale = 0;
     this.menuAlpha = 1;
     this.logoX = 1000;
     this.logoSpeed = this.pauseAlpha = this.pauseOpaque = 0;
@@ -274,13 +276,13 @@ export class Game {
     intro.color = 0;
     intro.depth = 100;
   }
-  /** A tutorial run that has not finished the tutorial yet (`finishTutorial`). */
-  get inTutorial() {
-    return !!this.tutorial && !this.board.tutorialDone;
+  /** Enemy lessons can continue beyond the thumb reminder's cutoff. */
+  get canNag() {
+    return !!this.tutorial && !this.board.tutorialDone && this.score < TUTORIAL_SCORE;
   }
   /** The stickman's attacks hit nothing: see `harmless`. */
   get disarmed() {
-    return this.harmless && this.inTutorial;
+    return this.harmless && this.canNag;
   }
   showScores() {
     if (!this.started) {
@@ -1037,6 +1039,7 @@ export class Game {
       this.logoX += this.logoSpeed;
     }
     this.updateTutorial(previousX);
+    if (p.alive && (this.tutorial?.alpha || this.disarmed)) this.tutorialTicks++;
     for (const e of [...this.actors]) this.animate(e);
     this.actors = this.actors.filter((e) => e.alive);
     // menu_highscore's alarm[0] = 120 is set on the death step and fires 120 steps later; the

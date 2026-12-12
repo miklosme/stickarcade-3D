@@ -6,12 +6,13 @@ import type { Game } from './engine';
 
 // Keep the existing whole seconds for score review. Use ticks for the sky, so a
 // run just short of a full day doesn't round up and midnight doesn't reset it.
-function runTime(ticks: number) {
+function runTime(ticks: number, tutorialTicks = 0) {
+  const skyTicks = ticks - tutorialTicks;
   const day_cycle_seconds = DAY_CYCLE.minutes * 60;
   return {
     seconds: Math.round(ticks / HZ),
-    game_hour: runHour(ticks),
-    day_cycles: ticks / (HZ * day_cycle_seconds),
+    game_hour: runHour(skyTicks),
+    day_cycles: skyTicks / (HZ * day_cycle_seconds),
     day_cycle_seconds,
   };
 }
@@ -28,7 +29,7 @@ export type RunEvent =
 
 type RunView = Pick<
   Game,
-  'started' | 'score' | 'deathScore' | 'deathTicks' | 'killed' | 'tickCount' | 'tutorial' | 'board'
+  'started' | 'score' | 'deathScore' | 'deathTicks' | 'killed' | 'tickCount' | 'tutorialTicks' | 'tutorial' | 'board'
 > & {
   player: Pick<Game['player'], 'alive'>;
 };
@@ -41,7 +42,7 @@ export class RunTracker {
   private tutorial = false;
   private best = 0;
   // Leaving resets the Game before this sees it stopped.
-  private last = { score: 0, kills: 0, ticks: 0 };
+  private last = { score: 0, kills: 0, ticks: 0, tutorialTicks: 0 };
   private over: Result | null = null;
 
   update(game: RunView): RunEvent | null {
@@ -51,11 +52,11 @@ export class RunTracker {
       const left = this.running && !this.dead;
       this.running = false;
       if (!left) return null;
-      const { score, kills, ticks } = this.last;
-      return { name: 'game_left', props: { score, kills, ...runTime(ticks), tutorial: this.tutorial } };
+      const { score, kills, ticks, tutorialTicks } = this.last;
+      return { name: 'game_left', props: { score, kills, ...runTime(ticks, tutorialTicks), tutorial: this.tutorial } };
     }
     const ticks = game.tickCount - this.startTick;
-    this.last = { score: game.score, kills: game.killed, ticks };
+    this.last = { score: game.score, kills: game.killed, ticks, tutorialTicks: game.tutorialTicks };
     if (!this.running) {
       this.running = true;
       this.dead = false;
@@ -74,7 +75,7 @@ export class RunTracker {
       this.over = {
         score: game.deathScore,
         kills: game.killed,
-        ...runTime(deathTick),
+        ...runTime(deathTick, game.tutorialTicks),
         tutorial: this.tutorial,
       };
       return { name: 'game_over', props: { ...this.over, new_best: game.deathScore > this.best } };

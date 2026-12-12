@@ -21,7 +21,8 @@ game fetches the Gist ◀── Gist scoreboard.json ◀── bun run scoreboar
   `score_submitted`. In PostHog, use `game_over` and `game_left` to count each recorded run
   once. `day_cycles` measures full and partial days since Play (1.25 means one day and a
   quarter), `game_hour` is the sky's decimal hour from 0 to under 24, and `day_cycle_seconds`
-  is the configured length of a day. Pauses and time in the menu do not count.
+  is the configured length of a day. The sky excludes pauses, menus and visible tutorial
+  prompts. Run duration in `seconds` still includes time spent on lessons.
 - **The fetch** (`src/global-scores.ts`): the build reads the Gist's raw address from
   `VITE_SCOREBOARD_URL`; the deploy sets it from the repository variable `SCOREBOARD_URL`. Local
   builds, `bun run dev` and the performance runs have none and fetch nothing. The last copy is
