@@ -114,7 +114,7 @@ export function returnLight(width: number, from: Daylight, elapsed: number, targ
   return light;
 }
 
-type Frame = Pick<Game, 'mode' | 'started' | 'tickCount' | 'width' | 'score' | 'grayscale' | 'player'>;
+type Frame = Pick<Game, 'mode' | 'started' | 'tutorialTicks' | 'tickCount' | 'width' | 'score' | 'grayscale' | 'player'>;
 
 export class SkyClock {
   private startTick = 0;
@@ -128,7 +128,8 @@ export class SkyClock {
   ) {}
 
   update(g: Frame): Daylight {
-    const { tickCount: tick, width, mode } = g;
+    const { width, mode } = g;
+    const tick = g.tickCount - g.tutorialTicks;
     const prev = this.previous;
     const reset = !prev || prev.player !== g.player || tick < prev.tick;
     if (reset) {

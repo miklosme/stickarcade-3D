@@ -296,12 +296,12 @@ export function createShot(
         s.move(1, 150 + STICK_REACH + 12, 330, 1, 0);
         stick = stickFrame(s, 0.1);
       } else if (screen === 'stick-hint') {
-        // A run let go of with a flick: the reminder at full strength.
+        // The Nag during a gap between lessons.
         const s = new ThumbStick();
         s.start(1, 150, 350);
         s.move(1, 180, 350, 1, 0);
-        s.end(1, 0.2);
-        stick = stickFrame(s, 1);
+        s.end(1, 0.2, true, true);
+        stick = stickFrame(s, 2, true);
       } else if (screen === 'stick-nag') {
         // A tutorial run, a Skeleton being taught, and the running thumb let go of: the Nag in the
         // banner's place.

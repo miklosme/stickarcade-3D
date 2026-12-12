@@ -444,7 +444,9 @@ the menu palette from 13:30 to 16:00 and stays there through 18:15. It blends in
 by 20:15. At `DAY_CYCLE.goldenScore` the softer palette fades out over six seconds, giving
 the rest of the run golden afternoons. Local lights work throughout. There is no clock on the HUD.
 
-`SkyClock` uses the elapsed `Game.tickCount` since Play. It tracks the player identity across
+`SkyClock` uses the elapsed `Game.tickCount` since Play minus `Game.tutorialTicks`.
+The sky holds while a lesson or the Nag is visible and resumes between lessons without
+catching up. It tracks the player identity across
 a reset and uses the previous Scoreboard frame for the return. When the player leaves the board,
 the sky moves forward to the menu hour. A short arc gets one extra turn. The sweep accelerates
 early, reduces lens glare as the sun crosses the trees and coasts into the menu light. The grey

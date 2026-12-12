@@ -1107,8 +1107,6 @@ function drawHud(
       b.sprite('s_tutorial_fade', 0, 0, 0, g.width / 853, 1, 0, 0xffffff, stick.hint);
       b.sprite('s_text_hold_thumb', 0, half, 85, 1, 1, 0, 0xffffff, stick.hint);
     }
-    // The reminder after a flick: below the score signboard and below a tutorial banner.
-    else if (stick.hint > 0) b.sprite('s_text_hold_thumb', 0, half, 165, 1, 1, 0, 0xffffff, stick.hint);
   }
 }
 /** hideUI: leave out the in-game HUD and pause button (used by `bun run game:shot` for staged stills). */

@@ -6,7 +6,13 @@ const originalContext = globalThis.AudioContext;
 const originalFetch = globalThis.fetch;
 const start = mock((_when: number, _at: number, _length: number) => {});
 const decode = mock(async () => ({}) as AudioBuffer);
-const master = { gain: { value: 1 }, connect: () => {} };
+const stop = mock((_when: number) => {});
+const suspend = mock(async () => {});
+const ramp = mock((_level: number, _time: number) => {});
+const master = {
+  gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime: ramp },
+  connect: () => {},
+};
 let audio: GameAudio;
 
 beforeEach(() => {
@@ -25,10 +31,10 @@ beforeEach(() => {
       release: {},
       connect: () => {},
     });
-    createBufferSource = () => ({ playbackRate: { value: 1 }, connect: () => {}, start });
+    createBufferSource = () => ({ playbackRate: { value: 1 }, connect: () => {}, start, stop });
     decodeAudioData = decode;
     resume = async () => {};
-    suspend = async () => {};
+    suspend = suspend;
     close = async () => {};
   } as unknown as typeof AudioContext;
 });
@@ -37,6 +43,9 @@ afterEach(() => {
   audio.dispose();
   decode.mockClear();
   start.mockClear();
+  stop.mockClear();
+  suspend.mockClear();
+  ramp.mockClear();
   globalThis.AudioContext = originalContext;
   globalThis.fetch = originalFetch;
 });
@@ -60,10 +69,11 @@ test('unlock decodes a preloaded bank and mute and visibility silence effects', 
   audio.play('punchAir');
   expect(start).toHaveBeenCalledTimes(1);
   audio.setEnabled(false);
-  expect(master.gain.value).toBe(0);
+  expect(ramp).toHaveBeenLastCalledWith(0, 0.012);
+  expect(stop).toHaveBeenCalledWith(0.012);
   audio.play('kick');
   audio.setEnabled(true);
-  expect(master.gain.value).toBe(1);
+  expect(ramp).toHaveBeenLastCalledWith(1, 0.012);
   audio.setHidden(true);
   audio.play('kick');
   expect(start).toHaveBeenCalledTimes(1);
@@ -96,4 +106,24 @@ test('grass uses every take in each bag and never repeats across bags', () => {
     }
     expect(used.size).toBe(12);
   }
+});
+
+test('hiding fades out, cancels cues and stays silent if still muted on return', async () => {
+  await audio.preload();
+  audio.unlock();
+  await Promise.resolve();
+  audio.play('pause');
+  audio.setHidden(true);
+  expect(stop).toHaveBeenCalledWith(0.012);
+  expect(ramp).toHaveBeenLastCalledWith(0, 0.012);
+  expect(suspend).not.toHaveBeenCalled();
+  audio.setEnabled(false);
+  audio.setHidden(false);
+  await Bun.sleep(60);
+  expect(suspend).toHaveBeenCalledTimes(1);
+  expect(ramp).toHaveBeenLastCalledWith(0, 0.012);
+  audio.setEnabled(true);
+  // The phone froze currentTime before the scheduled stop.
+  expect(stop).toHaveBeenLastCalledWith(0);
+  expect(start).toHaveBeenCalledTimes(1);
 });

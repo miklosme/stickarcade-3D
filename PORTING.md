@@ -65,17 +65,16 @@ come from the original font sheets; score digits preserve proportional spacing.
   movement lesson now shows a hand holding the Thumbstick under "SLIDE AND HOLD
   TO MOVE" (the Original's swipe hands and banner stay in the 2D reference mode).
   The Thumbstick hides once the player has run with the thumb down for 6 seconds
-  in all; a Flick (a run let go of within 0.5 s) shows the reminder "HOLD YOUR
-  THUMB DOWN / TO KEEP RUNNING" (once the stick is hidden, after two in a row).
-  The stick comes back with the reminder, shown where the thumb let go, and the
-  count that hides it starts again. In a tutorial run that has not finished the
-  tutorial, any running thumb let go of and not back within 1 s brings the
+  in all. A Flick (a run shorter than 0.5 s) does not count toward those 6 seconds.
+  Only in an unfinished tutorial below 3,000 points, lifting the running thumb
+  for a second brings back the stick where the thumb let go and shows the
   reminder (the Nag), which stays until the thumb is down again. The Nag takes
   the tutorial banner's place, and while it shows the stickman's punches and
   kicks hit nothing (`Game.harmless`, set by `src/App.tsx`; `Game.hit` returns
   and a punched crate stays whole), the way a taught enemy takes no life in the
   Original's tutorial. It is a gameplay change for touch tutorial runs only (the
-  user's decision, 2026-12-11).
+  user's decision, 2026-12-11). At 3,000 the Nag ends even if lessons remain.
+  Flicks outside that window never show a separate reminder (2026-12-12).
 - The tutorial plays while the flag `stickarcade.tutorial-done.v1` is missing
   from `localStorage` (`Scoreboard.tutorialDone`, `src/game/scores.ts`). The
   Original plays it while the best score is below 3,000; here a tutorial run

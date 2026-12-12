@@ -499,6 +499,24 @@ describe('End-of-game local storage', () => {
     replay.start();
     expect(replay.tutorial).not.toBeNull();
   });
+  test('the Nag ends at 3,000 even before the last lesson and stays off for graduates', () => {
+    const g = new Game(853, new Scoreboard(new MemoryStorage()));
+    g.start();
+    g.harmless = true;
+    g.score = 2999;
+    expect(g.canNag).toBe(true);
+    expect(g.disarmed).toBe(true);
+    g.score++;
+    expect(g.canNag).toBe(false);
+    expect(g.disarmed).toBe(false);
+    expect(g.board.tutorialDone).toBe(false);
+    g.board.setTutorialDone(true);
+    g.reset();
+    g.start();
+    expect(g.score).toBe(0);
+    expect(g.canNag).toBe(false);
+  });
+
   test('while the Nag shows in a tutorial run, the stickman hits nothing; once the tutorial is done, he does', () => {
     const g = new Game(853, new Scoreboard(new MemoryStorage()), () => 0.5);
     g.start();

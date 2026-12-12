@@ -287,12 +287,11 @@ describe('remade 2D UI atlas (src/game/ui.json)', () => {
     const stick = stickFrame(thumb, 0);
     drawUI(batch, game, false, true, 'touch', false, stick);
     expect(batch.count).toBe(touchMoveVerts - 6);
-    // After a flick, the reminder shows below the lesson's banner, and the stick where the thumb
-    // let go: 3 more quads than the lesson alone
+    // Outside the Nag window, a flick adds no second banner or resting stick.
     thumb.move(1, 230, 300, 1, 0);
     thumb.end(1, 0.2);
     drawUI(batch, game, false, true, 'touch', false, stickFrame(thumb, 1));
-    expect(batch.count).toBe(touchMoveVerts + 18);
+    expect(batch.count).toBe(touchMoveVerts);
     // The Original's swipe hand in original 2D mode
     batch.original = true;
     expect(() => drawUI(batch, game, false, true, 'touch', false, stick)).not.toThrow();

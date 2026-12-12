@@ -161,13 +161,13 @@ function Scene({
   useFrame(({ gl, size, viewport }, delta) => {
     if (gl.getContext().isContextLost()) return;
     const still = shot?.current;
-    const stickNow = still
+    let stickNow = still
       ? (still.stick ?? null)
       : stickFrame(
           stick,
           performance.now() / 1000,
           // A switch to the keyboard ends the Nag: it would hide the keyboard lesson.
-          game.inTutorial &&
+          game.canNag &&
             inputDevice.current === 'touch' &&
             menuStateRef.current === 'playing' &&
             game.player.alive,
@@ -176,10 +176,16 @@ function Scene({
     // While the tutorial run's Nag shows, the stickman's attacks hit nothing (Game.harmless).
     if (!still) game.harmless = !!stickNow?.nag;
     if (!still && !document.hidden && shouldAdvanceSimulation(menuStateRef.current)) {
+      game.advanceWithSound(delta, audio.play);
+      // A score change during this frame can end the Nag before we draw or cue it.
+      if (stickNow?.nag && !game.canNag) {
+        stick.clear();
+        stickNow = null;
+        game.harmless = false;
+      }
       const hint = !!stickNow?.hint;
       if (hint && !hintVisible.current) audio.play('lesson');
       hintVisible.current = hint;
-      game.advanceWithSound(delta, audio.play);
     }
     if (analyticsEnabled && !still) {
       const run = runs.update(game);
@@ -581,7 +587,6 @@ export default function App() {
     audio.unlock();
     if (id === 'sound') {
       audio.setEnabled(!audio.enabled);
-      audio.play('click');
       track('sound_toggled', { enabled: audio.enabled });
       update();
       return;
@@ -660,7 +665,7 @@ export default function App() {
       event.pointerId,
       performance.now() / 1000,
       menuStateRef.current === 'playing' && game.player.alive && !game.paused,
-      game.inTutorial,
+      game.canNag,
     );
     if (wasMoving && !Array.from(gestures.current.values()).some((g) => g.movement)) game.touchMove(0);
   };

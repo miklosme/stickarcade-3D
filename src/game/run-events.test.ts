@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { HZ } from './assets';
-import { DAY_CYCLE, SkyClock } from './daylight';
+import { DAY_CYCLE, runHour, SkyClock } from './daylight';
 import { Game } from './engine';
 import { RunTracker } from './run-events';
 import { Scoreboard } from './scores';
@@ -93,8 +93,8 @@ test('death and score submission use the death tick even when one frame advances
   game.score = 900;
   const over = runs.update(game);
   expect(over?.props).toMatchObject({
-    game_hour: expect.closeTo(DAY_CYCLE.startHour + 48 / (DAY_CYCLE.minutes * 60)),
-    day_cycles: 2 / (DAY_CYCLE.minutes * 60),
+    game_hour: expect.closeTo(runHour(1)),
+    day_cycles: 1 / (HZ * DAY_CYCLE.minutes * 60),
   });
   game.tickCount += 10 * HZ;
   runs.update(game);
