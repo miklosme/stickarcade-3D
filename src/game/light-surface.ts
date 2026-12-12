@@ -79,21 +79,23 @@ void main(){
   float strength=skyTime.x;
   if(abs(texpage-${sky}.)<.5){
     vec3 sky=vec3(0.);
-    if(night<1.){
-      float r=length(screen-sun);
-      float haze=smoothstep(-30.,365.,screen.y);
-      float gold=1.-smoothstep(20.,320.,r);
-      vec3 top=vec3(.11,.47,.81)+noon*vec3(-.06,.08,.08)+dusk*vec3(.28,-.25,-.21);
-      vec3 low=vec3(.99,.91,.72)+noon*vec3(-.24,.04,.26)+dusk*vec3(.01,-.4,-.37);
-      sky=mix(top,low,haze)+vec3(.06,.38,.43)*haze*(1.-haze);
-      sky+=dusk*vec3(.28,-.05,-.05)*smoothstep(.0,.6,haze);
-      sky=mix(sky,vec3(1.,.72,.29)+noon*vec3(0.,.18,.39),gold*.88);
-      sky+=vec3(.45,.32,.25)*gold*(1.-gold);
-      sky=mix(sky,vec3(1.,1.,.93),1.-smoothstep(22.,64.,r));
-    }
-    if(night>0.){
-      vec2 moon=skyTime.w>.5?sun:vec2(0.,600.);
-      sky=mix(sky,nightSky(screen,moon,skyTime.y,skyTime.z),night);
+    if(menu<1.){
+      if(night<1.){
+        float r=length(screen-sun);
+        float haze=smoothstep(-30.,365.,screen.y);
+        float gold=1.-smoothstep(20.,320.,r);
+        vec3 top=vec3(.11,.47,.81)+noon*vec3(-.06,.08,.08)+dusk*vec3(.28,-.25,-.21);
+        vec3 low=vec3(.99,.91,.72)+noon*vec3(-.24,.04,.26)+dusk*vec3(.01,-.4,-.37);
+        sky=mix(top,low,haze)+vec3(.06,.38,.43)*haze*(1.-haze);
+        sky+=dusk*vec3(.28,-.05,-.05)*smoothstep(.0,.6,haze);
+        sky=mix(sky,vec3(1.,.72,.29)+noon*vec3(0.,.18,.39),gold*.88);
+        sky+=vec3(.45,.32,.25)*gold*(1.-gold);
+        sky=mix(sky,vec3(1.,1.,.93),1.-smoothstep(22.,64.,r));
+      }
+      if(night>0.){
+        vec2 moon=skyTime.w>.5?sun:vec2(0.,600.);
+        sky=mix(sky,nightSky(screen,moon,skyTime.y,skyTime.z),night);
+      }
     }
     // Slide the painted disc with the live one. Pin the gradient at the top
     // of the screen and leave the disc and its immediate halo undistorted.
@@ -112,6 +114,15 @@ void main(){
   }
   float shadow=coverage();
   if(paint.a<.002) discard;
+  // Fast path for title screen and unlit menu-palette afternoon: skip normal-map fetch & sun math
+  // on all non-wheel Stage layers when no local glow lights are active.
+  if(menu==1. && lightCount==0 && !wheel){
+    vec3 title=paint.rgb;
+    if(abs(texpage-${page('ground')}.)<.5) title*=mix(vec3(1.),vec3(.6,.74,.64),shadow);
+    else if(abs(texpage-${page('tower')}.)<.5) title*=mix(vec3(1.),shadowTint,shadow);
+    gl_FragColor=vec4(title,paint.a)*color;
+    return;
+  }
   vec3 field;
   ${artPages.map((p, i) => `if(abs(texpage-${p}.)<.5) field=texture2D(normalMap[${i + 1}],normalUv).rgb; else`).join('\n')}
   field=texture2D(normalMap[0],normalUv).rgb;
@@ -150,37 +161,39 @@ void main(){
   float sunlit=(1.-shadow)*strength;
   float facing=dot(n,key);
   float crest=smoothstep(.42,.93,facing);
-  vec3 warm=vec3(1.,.68,.22)+noon*vec3(0.,.18,.34);
   vec3 c=paint.rgb;
-  if(wheel||plank){
-    // A rotating bevel and a separate, tighter reflection on the polished cap.
-    float gloss=wheel?field.b:0.;
-    float edge=dot(n.xy,normalize(key.xy));
-    c*=vec3(.86,.78,.85)-vec3(.44,.34,.15)*max(-edge,0.);
-    c+=(1.-c)*warm*(.22+c)*max(edge,0.)*(plank?1.42:.91+gloss);
-    float h=max(0.,dot(n,normalize(key+vec3(0.,0.,1.))));
-    c+=(1.-c)*warm*pow(h,10.+26.*gloss)*gloss*gloss*2.7;
-  }else{
-    // Remove part of the directional light already present in the painting before
-    // relighting. Preserve painted crevice occlusion and distance haze.
-    float baked=dot(n,vec3(${PAINTED}));
-    // Make the turn from cool skylight to warm direct light span the whole form.
-    float lit=smoothstep(.04,.86,facing-.22*(baked-.28))*strength;
-    vec3 fill=c*vec3(.60,.59,.78)+vec3(.018,.021,.069);
-    vec3 direct=c*vec3(1.09,.98,.74)+(1.-c)*warm*(.2+.49*crest);
-    // The broken soil faces mostly away from the sky. Leave its deep cracks in shade.
-    float soil=abs(texpage-${page('ground')}.)<.5?smoothstep(393.,423.,screen.y):0.;
-    c=mix(c,mix(fill,direct,lit),surface.x*(1.-.52*soil));
-    // Transmitted sunlight around the scallops and through the fine grass blades.
-    float back=1.-smoothstep(15.,360.,distanceToSun);
-    float rim=max(dot(n.xy,toward),0.)*back;
-    c+=(1.-c)*vec3(1.,.74,.24)*field.b*surface.y*(.85*crest+2.35*rim)*sunlit;
-    c*=mix(vec3(1.),tint,shadow);
+  if(night<1.){
+    vec3 warm=vec3(1.,.68,.22)+noon*vec3(0.,.18,.34);
+    if(wheel||plank){
+      // A rotating bevel and a separate, tighter reflection on the polished cap.
+      float gloss=wheel?field.b:0.;
+      float edge=dot(n.xy,normalize(key.xy));
+      c*=vec3(.86,.78,.85)-vec3(.44,.34,.15)*max(-edge,0.);
+      c+=(1.-c)*warm*(.22+c)*max(edge,0.)*(plank?1.42:.91+gloss);
+      float h=max(0.,dot(n,normalize(key+vec3(0.,0.,1.))));
+      c+=(1.-c)*warm*pow(h,10.+26.*gloss)*gloss*gloss*2.7;
+    }else{
+      // Remove part of the directional light already present in the painting before
+      // relighting. Preserve painted crevice occlusion and distance haze.
+      float baked=dot(n,vec3(${PAINTED}));
+      // Make the turn from cool skylight to warm direct light span the whole form.
+      float lit=smoothstep(.04,.86,facing-.22*(baked-.28))*strength;
+      vec3 fill=c*vec3(.60,.59,.78)+vec3(.018,.021,.069);
+      vec3 direct=c*vec3(1.09,.98,.74)+(1.-c)*warm*(.2+.49*crest);
+      // The broken soil faces mostly away from the sky. Leave its deep cracks in shade.
+      float soil=abs(texpage-${page('ground')}.)<.5?smoothstep(393.,423.,screen.y):0.;
+      c=mix(c,mix(fill,direct,lit),surface.x*(1.-.52*soil));
+      // Transmitted sunlight around the scallops and through the fine grass blades.
+      float back=1.-smoothstep(15.,360.,distanceToSun);
+      float rim=max(dot(n.xy,toward),0.)*back;
+      c+=(1.-c)*vec3(1.,.74,.24)*field.b*surface.y*(.85*crest+2.35*rim)*sunlit;
+      c*=mix(vec3(1.),tint,shadow);
+    }
+    // Light through a cool atmosphere. Retain the painted colours in the midtones
+    // and let the moon pick out the same bevels and leaf tips as the sun.
+    c*=vec3(1.)+dusk*vec3(.01,-.34,-.16)+noon*vec3(-.015,.035,.15);
+    c+=dusk*vec3(.045,.018,.083);
   }
-  // Light through a cool atmosphere. Retain the painted colours in the midtones
-  // and let the moon pick out the same bevels and leaf tips as the sun.
-  c*=vec3(1.)+dusk*vec3(.01,-.34,-.16)+noon*vec3(-.015,.035,.15);
-  c+=dusk*vec3(.045,.018,.083);
   if(night>0.){
     vec3 shade=paint.rgb*vec3(.24,.35,.55)+vec3(.036,.054,.17);
     float facingMoon=smoothstep(.14,.92,facing)*sunlit;

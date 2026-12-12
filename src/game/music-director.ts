@@ -52,6 +52,9 @@ export class MusicDirector {
   /** The player has made a combo kill (a punch or kick kill at combo x2 or more) since the menu. */
   comboKill = false;
 
+  private restoreHit: (() => void) | null = null;
+  private mix: MusicMix = { intensity: 0, bonus: false, immortal: false, muffle: 0 };
+
   /**
    * Listen for the player's punches and kicks. `Game.hit` is the player's attack: an enemy alive
    * before it and dead after it was killed by that punch or kick. A sheepball, crate or saw wheel
@@ -59,12 +62,18 @@ export class MusicDirector {
    * change: the wrapper calls the original and only looks.
    */
   constructor(game: Pick<Game, 'actors' | 'hit' | 'combo'>) {
-    const hit = game.hit.bind(game);
-    game.hit = (type, position) => {
-      const alive = game.actors.filter((e) => e.alive && isEnemy(e));
+    const origHit = game.hit;
+    const hit = origHit.bind(game);
+    const wrapped: typeof game.hit = (type, position) => {
+      const alive: typeof game.actors = [];
+      for (let i = 0; i < game.actors.length; i++) {
+        const e = game.actors[i]!;
+        if (e.alive && isEnemy(e)) alive.push(e);
+      }
       hit(type, position);
       let kills = 0;
-      for (const e of alive) {
+      for (let i = 0; i < alive.length; i++) {
+        const e = alive[i]!;
         if (e.alive) continue;
         kills++;
         this.meleeKills.add(e.kind as EnemyKind);
@@ -73,6 +82,15 @@ export class MusicDirector {
       // Each kill raises the combo by one (to 5 at most), so a kill at x2 or more leaves it at 3 or more.
       if (kills > 0 && game.combo >= 3) this.comboKill = true;
     };
+    game.hit = wrapped;
+    this.restoreHit = () => {
+      if (game.hit === wrapped) game.hit = origHit;
+    };
+  }
+
+  dispose() {
+    this.restoreHit?.();
+    this.restoreHit = null;
   }
 
   /**
@@ -105,13 +123,12 @@ export class MusicDirector {
     const step = SLEW * seconds;
     this.intensity += Math.max(-step, Math.min(step, target - this.intensity));
 
-    return {
-      intensity: this.intensity,
-      bonus: playing && game.bonus > 0,
-      immortal: playing && game.shield > 0,
-      muffle:
-        game.mode === 'dying' ? Math.min(1, game.deathTicks / DEATH_TICKS) : game.paused ? PAUSE_MUFFLE : 0,
-    };
+    this.mix.intensity = this.intensity;
+    this.mix.bonus = playing && game.bonus > 0;
+    this.mix.immortal = playing && game.shield > 0;
+    this.mix.muffle =
+      game.mode === 'dying' ? Math.min(1, game.deathTicks / DEATH_TICKS) : game.paused ? PAUSE_MUFFLE : 0;
+    return this.mix;
   }
 
   private milestone(game: Game): number {

@@ -39,18 +39,34 @@ import {
   GameRenderer,
   litColourPages,
   normalPages,
+  overlays,
   renderFrameKey,
   ui,
   uiSpriteStyle,
+  worldFrameKey,
   type GameButton,
   type OriginalPageLoader,
 } from './game/render';
 import type { CastLibrary } from './game/cast';
-import { loadCastLibrary } from './game/cast-load';
 import { stage as paintedStage, stageNames } from './game/stage';
 import { GamePrompt } from './ui/GamePrompt';
 import type { Shot } from './shot';
 import logo from './game/logo.json';
+
+const CANVAS_CAMERA = { position: [0, 0, 10] as [number, number, number] };
+const CANVAS_DPR: [number, number] = [1, 2];
+// Everything drawn directly to the default canvas is an opaque fullscreen quad (`displayMesh`) plus
+// screen-aligned 2D UI (`uiBatch`), both with depthTest/depthWrite disabled. All 3D models render
+// into CastRenderer's own 4x MSAA target, so disabling MSAA/depth/stencil on the default backbuffer
+// saves ~25-35 MB VRAM and removes a redundant fullscreen MSAA resolve on every drawn frame.
+const CANVAS_GL = {
+  antialias: false,
+  depth: false,
+  stencil: false,
+  alpha: false,
+  powerPreference: 'high-performance' as const,
+  toneMapping: THREE.NoToneMapping,
+};
 
 function configureOriginalPage(texture: THREE.Texture) {
   texture.colorSpace = THREE.NoColorSpace;
@@ -104,18 +120,21 @@ function Scene({
   );
   const fingerprint = useRef('');
   const lastFrameKey = useRef<string | null>(null);
+  const lastWorldKey = useRef<string | null>(null);
   const drawEpoch = useRef(0);
   const drawSize = useMemo(() => new THREE.Vector2(), []);
   const hintVisible = useRef(false);
   const director = useMemo(() => new MusicDirector(game), [game]);
   useEffect(() => {
     lastFrameKey.current = null;
+    lastWorldKey.current = null;
     if (observe) observe.current = () => renderer.observe(game);
     return () => {
       if (observe) observe.current = null;
+      director.dispose();
       renderer.dispose();
     };
-  }, [renderer, game, observe]);
+  }, [renderer, director, game, observe]);
   useEffect(() => {
     const invalidate = () => {
       drawEpoch.current++;
@@ -123,15 +142,24 @@ function Scene({
     const onVisibility = () => {
       if (!document.hidden) invalidate();
     };
+    const onContextLost = () => {
+      if (menuStateRef.current === 'playing' && !game.paused) {
+        game.paused = true;
+        syncMenu();
+      }
+    };
     const canvas = gl.domElement;
     canvas.addEventListener('webglcontextrestored', invalidate);
+    canvas.addEventListener('webglcontextlost', onContextLost);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       canvas.removeEventListener('webglcontextrestored', invalidate);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [gl]);
+  }, [gl, game, menuStateRef, syncMenu]);
   useFrame(({ gl, size, viewport }, delta) => {
+    if (gl.getContext().isContextLost()) return;
     const still = shot?.current;
     const stickNow = still
       ? (still.stick ?? null)
@@ -157,7 +185,8 @@ function Scene({
       const run = runs.update(game);
       if (run) track(run.name, run.props);
     }
-    if (audio.music && !still) audio.music.update(director.update(game, delta, audio.music.bar));
+    if (audio.music && !still && !document.hidden)
+      audio.music.update(director.update(game, delta, audio.music.bar));
     renderer.hideUI = still ? !still.hud : false;
     renderer.promptOpen = isPromptState(menuStateRef.current);
     renderer.sprites = still?.sprites ?? false;
@@ -165,12 +194,13 @@ function Scene({
     renderer.stick = stickNow;
     if (still) {
       lastFrameKey.current = null;
+      lastWorldKey.current = null;
       renderer.render(gl, game, true);
       still.ready = renderer.ready;
       still.drawn++;
     } else {
       gl.getDrawingBufferSize(drawSize);
-      const key = renderFrameKey({
+      const frameInput = {
         game,
         renderer,
         bufferWidth: drawSize.x,
@@ -179,24 +209,17 @@ function Scene({
         canvasHeight: size.height,
         dpr: viewport.dpr,
         epoch: drawEpoch.current,
-      });
+      };
+      const key = renderFrameKey(frameInput);
       if (key !== lastFrameKey.current) {
-        renderer.render(gl, game);
+        const wKey = worldFrameKey(frameInput);
+        const uiOnly = wKey === lastWorldKey.current;
+        renderer.render(gl, game, false, uiOnly);
         lastFrameKey.current = key;
+        lastWorldKey.current = wKey;
       }
     }
-    const next = [
-      game.mode,
-      game.started,
-      game.paused,
-      game.needsName,
-      game.guiVisible,
-      game.guiShift,
-      game.player.visible,
-      game.player.alive,
-      game.width,
-      game.mobile,
-    ].join(':');
+    const next = `${game.mode}:${game.started}:${game.paused}:${game.needsName}:${game.guiVisible}:${game.guiShift}:${game.player.visible}:${game.player.alive}:${game.width}:${game.mobile}`;
     if (next !== fingerprint.current) {
       fingerprint.current = next;
       syncMenu();
@@ -272,6 +295,7 @@ export default function App() {
     dispatch({ type: 'SYNC', snapshot: snapshotEngine(game) });
   }, [dispatch, game]);
   const stage = useRef<HTMLDivElement>(null);
+  const stageRect = useRef<DOMRect | null>(null);
   // Dev builds can hold the game still in a given state for `bun run game:shot` (src/shot.ts).
   const shot = useRef<Shot | null>(null);
   const observe = useRef<(() => void) | null>(null);
@@ -337,11 +361,20 @@ export default function App() {
     let loadedCast: CastLibrary | null = null;
     const loader = new THREE.TextureLoader();
     const pendingPages = new Map<number, Promise<THREE.Texture>>();
+    const wheelStageIndex = assets.pages.length + stageNames.indexOf('wheel');
     loadOriginalPageRef.current = (page: number) => {
       const existing = pendingPages.get(page);
       if (existing) return existing;
-      const p = loader.loadAsync(assetUrl(assets.pages[page]!)).then((texture) => {
-        configureOriginalPage(texture);
+      const file = page === wheelStageIndex ? paintedStage.layers.wheel!.file : assets.pages[page]!;
+      const p = loader.loadAsync(assetUrl(file)).then((texture) => {
+        if (page === wheelStageIndex) {
+          texture.colorSpace = THREE.NoColorSpace;
+          texture.magFilter = THREE.LinearFilter;
+          texture.generateMipmaps = true;
+          texture.minFilter = THREE.LinearMipmapLinearFilter;
+        } else {
+          configureOriginalPage(texture);
+        }
         if (cancelled) {
           texture.dispose();
           throw new Error('Disposed');
@@ -355,40 +388,52 @@ export default function App() {
       });
       return p;
     };
-    const castPromise = loadCastLibrary();
+    // Dynamically import the 3D Cast loader so GLTFLoader, MeshoptDecoder WASM and rig JSONs stay
+    // off the initial entry bundle, and start loading once first-frame textures arrive so they
+    // never compete for mobile bandwidth before the first paint.
+    let resolveCast!: (library: CastLibrary) => void;
+    let rejectCast!: (error: unknown) => void;
+    const castPromise = new Promise<CastLibrary>((resolve, reject) => {
+      resolveCast = resolve;
+      rejectCast = reject;
+    });
     castRef.current = castPromise;
-    void castPromise
-      .then((library) => {
-        if (cancelled) library.dispose();
-        else loadedCast = library;
-      })
-      .catch((error) => console.error('Unable to load the 3D cast models', error));
-    // the Original's atlas pages (only page 1 up front; the rest load on demand over 1x1
-    // placeholders), the painted Stage's layers, the logo, new-style 2D sprite art pages, remade
-    // 2D UI sprite pages, then the colour pictures and the normal maps of the lit material, in the
-    // order the batch numbers them
+    castPromise.catch((error) => console.error('Unable to load the 3D cast models', error));
+
+    // Order matches `render.ts`: Original atlas pages (all lazy-loaded on demand over 1x1
+    // placeholders), painted Stage layers (`wheel` shares `wheel.flat.webp`'s texture up front since
+    // 3D mode only uses its identical alpha silhouette), logo, new-style 2D art, remade UI, packed
+    // 4-overlay gradient sheet, lit colour pages, then normal maps.
     const paths = [
       ...assets.pages,
       ...stageNames.map((name) => paintedStage.layers[name]!.file),
       logo.file,
       ...art.pages.map((p) => p.file),
       ...ui.pages.map((p) => p.file),
+      ...overlays.pages.map((p) => p.file),
       ...litColourPages,
       ...normalPages,
     ];
+    const artStart = assets.pages.length + stageNames.length + 1;
+    const artEnd = artStart + art.pages.length;
+    const overlayStart = artEnd + ui.pages.length;
+    const litColourStart = overlayStart + overlays.pages.length;
     const normalsAt = paths.length - normalPages.length;
-    Promise.all([
-      Promise.all(
-        paths.map((path, i) =>
-          i < assets.pages.length && i !== EAGER_ORIGINAL_PAGE
-            ? Promise.resolve(placeholderTexture())
-            : loader.loadAsync(assetUrl(path)),
-        ),
-      ),
-      audio.preload(),
-    ])
-      .then(([maps]) => {
+    Promise.all(
+      paths.map((path, i) => {
+        if (i < assets.pages.length && i !== EAGER_ORIGINAL_PAGE) {
+          return Promise.resolve(placeholderTexture());
+        }
+        // `wheel.webp` and `wheel.flat.webp` have identical alpha; reuse `wheel.flat.webp` up front.
+        if (i === wheelStageIndex) return Promise.resolve<THREE.Texture | null>(null);
+        return loader.loadAsync(assetUrl(path));
+      }),
+    )
+      .then((rawMaps) => {
+        const wheelFlat = rawMaps[litColourStart]!;
+        const maps = rawMaps.map((t, i) => (i === wheelStageIndex ? wheelFlat : t!));
         maps.forEach((texture, i) => {
+          if (i === wheelStageIndex) return;
           loaded.add(texture);
           if (i < assets.pages.length) {
             configureOriginalPage(texture);
@@ -401,16 +446,37 @@ export default function App() {
           // in Batch so thin 1-game-px drips never blur outward from coarse mip levels
           texture.generateMipmaps = true;
           texture.minFilter = THREE.LinearMipmapLinearFilter;
-          if (i >= assets.pages.length + stageNames.length + 1) texture.anisotropy = 4;
-          // a normal is a direction: it is read as it is stored, without mipmaps to average it away
-          if (i >= normalsAt) {
+          if (i >= artStart && i < artEnd) texture.anisotropy = 4;
+          // Overlays (`overlays.webp`) and normal maps are sampled directly without mipmaps.
+          if ((i >= overlayStart && i < litColourStart) || i >= normalsAt) {
             texture.generateMipmaps = false;
             texture.minFilter = THREE.LinearFilter;
             texture.anisotropy = 1;
           }
         });
-        if (cancelled) loaded.forEach((t) => t.dispose());
-        else setTextures(maps);
+        if (cancelled) {
+          loaded.forEach((t) => t.dispose());
+          return;
+        }
+        setTextures(maps);
+        // Kick off non-blocking background loads after first-frame textures are ready:
+        // 3D models, SFX/music, and pre-decoding the CSS prompt sheet + font to prevent end-screen hitches.
+        void import('./game/cast-load')
+          .then(({ loadCastLibrary }) => loadCastLibrary())
+          .then((library) => {
+            if (cancelled) library.dispose();
+            else {
+              loadedCast = library;
+              resolveCast(library);
+            }
+          }, rejectCast);
+        void audio.preload();
+        if (typeof Image !== 'undefined' && ui.pages[0]) {
+          const img = new Image();
+          img.src = assetUrl(ui.pages[0].file);
+          void img.decode?.().catch(() => {});
+        }
+        void document.fonts?.load('700 29px Fredoka').catch(() => {});
       })
       .catch((error) => console.error('Unable to load the original game assets', error));
     return () => {
@@ -424,7 +490,10 @@ export default function App() {
   useEffect(() => {
     const media = window.matchMedia('(pointer: coarse)');
     const fineMedia = window.matchMedia(KEYBOARD_MEDIA_QUERY);
-    const resize = () => {
+    let resizeRaf = 0;
+    const applyResize = () => {
+      resizeRaf = 0;
+      stageRect.current = null;
       setFullscreenOffered(fullscreenSupported(document) && isSmallTouchScreen(window));
       const next = layout(window.innerWidth, window.innerHeight);
       game.resize(next.logicalWidth);
@@ -433,9 +502,13 @@ export default function App() {
       setSize(next);
       update();
     };
-    resize();
+    const resize = () => {
+      if (!resizeRaf) resizeRaf = requestAnimationFrame(applyResize);
+    };
+    applyResize();
     window.addEventListener('resize', resize);
     const fullscreenChange = () => {
+      stageRect.current = null;
       setFullscreen(isFullscreen(document));
       if (fullscreenAsked.current) {
         fullscreenAsked.current = false;
@@ -467,8 +540,7 @@ export default function App() {
         if (!event.repeat && menuStateRef.current === 'menu') dispatch({ type: 'PLAY', tutorial: false });
         return;
       }
-      game.keyDown(event.key);
-      update();
+      if (!event.repeat) game.keyDown(event.key);
     };
     const up = (event: KeyboardEvent) => {
       if (isPromptState(menuStateRef.current)) return;
@@ -494,6 +566,7 @@ export default function App() {
     window.addEventListener('blur', blur);
     document.addEventListener('visibilitychange', visibility);
     return () => {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       window.removeEventListener('resize', resize);
       for (const type of FULLSCREEN_EVENTS) document.removeEventListener(type, fullscreenChange);
       media.removeEventListener('change', resize);
@@ -542,7 +615,7 @@ export default function App() {
     }
   };
   const point = (event: React.PointerEvent) => {
-    const rect = stage.current!.getBoundingClientRect();
+    const rect = (stageRect.current ??= stage.current!.getBoundingClientRect());
     return {
       x: ((event.clientX - rect.left) * game.width) / rect.width,
       y: ((event.clientY - rect.top) * HEIGHT) / rect.height,
@@ -552,9 +625,10 @@ export default function App() {
     if (event.button !== 0 || menuStateRef.current !== 'playing') return;
     audio.unlock();
     if (event.pointerType === 'touch') {
+      const mobileChanged = !game.mobile;
       game.mobile = true;
       inputDevice.onTouch();
-      update();
+      if (mobileChanged) update();
     }
     const p = point(event);
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -615,14 +689,9 @@ export default function App() {
         {textures && castRef.current && loadOriginalPageRef.current && (
           <Canvas
             orthographic
-            camera={{ position: [0, 0, 10] }}
-            dpr={[1, 2]}
-            gl={{
-              antialias: true,
-              alpha: false,
-              powerPreference: 'high-performance',
-              toneMapping: THREE.NoToneMapping,
-            }}
+            camera={CANVAS_CAMERA}
+            dpr={CANVAS_DPR}
+            gl={CANVAS_GL}
           >
             <Scene
               game={game}

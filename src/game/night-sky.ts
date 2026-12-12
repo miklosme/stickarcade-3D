@@ -66,7 +66,7 @@ vec3 nightSky(vec2 p,vec2 moon,float seconds,float aurora){
   float y=smoothstep(-47.,362.,p.y);
   vec3 sky=mix(vec3(.046,.068,.23),vec3(.41,.72,.83),y);
   sky+=vec3(.048,-.033,.106)*4.*y*(1.-y);
-  if(aurora>0.){
+  if(aurora>0. && p.y<290.){
     float time=seconds*.23;
     vec3 glow=polarCurtain(p+vec2(0.,52.),time*.63,2.8)*vec3(.87,.41,.83);
     glow+=polarCurtain(p,time,.0);

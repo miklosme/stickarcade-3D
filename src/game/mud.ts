@@ -608,6 +608,7 @@ export class MudSplashRenderer {
       const halfFloat =
         gl.extensions.has('EXT_color_buffer_float') || gl.extensions.has('EXT_color_buffer_half_float');
       this.bandTarget = new THREE.WebGLRenderTarget(worldWidth, bandPxH, {
+        format: THREE.RedFormat,
         type: halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
         depthBuffer: false,
         stencilBuffer: false,
@@ -693,6 +694,22 @@ export class MudSplashRenderer {
       }
 
       this.uploadParticles(this.staging, e.sx < 0 ? -1 : 1);
+      // Fit the composite quad horizontally to this splash's screen X bounds instead of shading the
+      // entire 1386 px band width (~6x fewer mud composite pixels per splash).
+      let minX = g.width;
+      let maxX = 0;
+      for (let i = 0; i < this.staging.length; i++) {
+        const p = this.staging[i]!;
+        const pad = Math.max(p.rx, p.ry) * QUAD_PAD + 6;
+        if (p.x - pad < minX) minX = p.x - pad;
+        if (p.x + pad > maxX) maxX = p.x + pad;
+      }
+      minX = Math.max(0, Math.floor(minX));
+      maxX = Math.min(g.width, Math.ceil(maxX));
+      if (maxX <= minX) continue;
+      this.compositeMesh.position.set((minX + maxX) * 0.5, MUD_BAND_TOP + BAND_HEIGHT * 0.5, 0);
+      this.compositeMesh.scale.set(maxX - minX, BAND_HEIGHT, 1);
+
       gl.setRenderTarget(this.bandTarget);
       gl.setClearColor(0x000000, 0);
       gl.clear(true, false, false);

@@ -50,7 +50,7 @@ export function isSmokeSprite(sprite: string): boolean {
 }
 
 const PARTICLES_PER_ACTOR = 15;
-const MAX_PARTICLES = 2048;
+const MAX_PARTICLES = 512;
 /** Two quads per particle: an outer contour pass behind all fills, then the shaded fill pass. */
 const MAX_QUADS = MAX_PARTICLES * 2;
 const QUAD_PAD = 1.38;
@@ -311,9 +311,37 @@ float smax(float a, float b, float k) {
   return -smin(-a, -b, k);
 }
 
-vec3 evalPuff(vec2 q, float seed, float wisp) {
+float puffHeight(vec2 q, vec2 c0, vec2 c1, vec2 c2, vec2 c3, vec2 c4,
+                 float rMain, float r1, float r2, float r3, float r4, float kh) {
+  vec2 v0 = q - c0;
+  vec2 v1 = q - c1;
+  vec2 v2 = q - c2;
+  vec2 v3 = q - c3;
+  vec2 v4 = q - c4;
+  float h0 = rMain - dot(v0, v0) / rMain + 0.08;
+  float h1 = r1    - dot(v1, v1) / r1    + 0.04;
+  float h2 = r2    - dot(v2, v2) / r2    + 0.01;
+  float h3 = r3    - dot(v3, v3) / r3    - 0.01;
+  float h4 = r4    - dot(v4, v4) / r4    - 0.03;
+  return smax(smax(smax(h0, h1, kh), smax(h2, h3, kh), kh), h4, kh);
+}
+
+void main() {
+  vec2 p = vUv.xy;
+  float aa = vUv.z;
+  float outlineSdf = vUv.w;
+  float rot = vShape.x;
+  float seed = vShape.y;
+  float wisp = vShape.z;
+  float shadeBias = vShape.w;
+
+  float cr = cos(rot);
+  float sr = sin(rot);
+  // Rotate into lobe space so the organic silhouette turns with the particle.
+  vec2 q = vec2(p.x * cr + p.y * sr, -p.x * sr + p.y * cr);
+
+  // Compute the 5 lobe centres and radii ONCE per fragment instead of 3x via repeated evalPuff calls.
   float a0 = seed * 6.2831853;
-  // Asymmetric organic lobe layout so puffs read as hand-sculpted clouds (never symmetric clovers).
   float j1 = fract(seed * 17.31) * 0.55 - 0.275;
   float j2 = fract(seed * 31.73) * 0.55 - 0.275;
   float j3 = fract(seed * 53.19) * 0.55 - 0.275;
@@ -338,53 +366,12 @@ vec3 evalPuff(vec2 q, float seed, float wisp) {
   vec2 v3 = q - c3;
   vec2 v4 = q - c4;
 
-  float l0 = length(v0);
-  float l1 = length(v1);
-  float l2 = length(v2);
-  float l3 = length(v3);
-  float l4 = length(v4);
-
   float k2 = mix(0.21, 0.30, wisp);
-  float sdf = smin(smin(smin(l0 - rMain, l1 - r1, k2), smin(l2 - r2, l3 - r3, k2), k2), l4 - r4, k2);
-
-  // Smooth paraboloid domes: +r at center, 0 at circle rim, negative outside so distant lobes never interfere.
-  float h0 = rMain - dot(v0, v0) / rMain + 0.08;
-  float h1 = r1    - dot(v1, v1) / r1    + 0.04;
-  float h2 = r2    - dot(v2, v2) / r2    + 0.01;
-  float h3 = r3    - dot(v3, v3) / r3    - 0.01;
-  float h4 = r4    - dot(v4, v4) / r4    - 0.03;
-
-  float kh = mix(0.12, 0.24, wisp);
-  float h = smax(smax(smax(h0, h1, kh), smax(h2, h3, kh), kh), h4, kh);
-
-  // Find top two lobe heights for soft inter-lobe crease shading.
-  float top1 = h0;
-  float top2 = -10.0;
-  if (h1 > top1) { top2 = top1; top1 = h1; } else if (h1 > top2) { top2 = h1; }
-  if (h2 > top1) { top2 = top1; top1 = h2; } else if (h2 > top2) { top2 = h2; }
-  if (h3 > top1) { top2 = top1; top1 = h3; } else if (h3 > top2) { top2 = h3; }
-  if (h4 > top1) { top2 = top1; top1 = h4; } else if (h4 > top2) { top2 = h4; }
-  float valley = (1.0 - smoothstep(0.0, 0.16, top1 - top2)) * (1.0 - wisp);
-
-  return vec3(sdf, h, valley);
-}
-
-void main() {
-  vec2 p = vUv.xy;
-  float aa = vUv.z;
-  float outlineSdf = vUv.w;
-  float rot = vShape.x;
-  float seed = vShape.y;
-  float wisp = vShape.z;
-  float shadeBias = vShape.w;
-
-  float cr = cos(rot);
-  float sr = sin(rot);
-  // Rotate into lobe space so the organic silhouette turns with the particle.
-  vec2 q = vec2(p.x * cr + p.y * sr, -p.x * sr + p.y * cr);
-
-  vec3 center = evalPuff(q, seed, wisp);
-  float sdf = center.x;
+  float sdf = smin(
+    smin(smin(length(v0) - rMain, length(v1) - r1, k2), smin(length(v2) - r2, length(v3) - r3, k2), k2),
+    length(v4) - r4,
+    k2
+  );
 
   if (outlineSdf > 0.0) {
     // Heavier, deeper cool-slate contour on the lower-left underside; lighter on the sunlit side.
@@ -410,10 +397,29 @@ void main() {
   float cov = 1.0 - smoothstep(-aa, aa, sdf);
   if (cov <= 0.004) discard;
 
+  // Smooth paraboloid domes: +r at center, 0 at circle rim, negative outside so distant lobes never interfere.
+  float h0 = rMain - dot(v0, v0) / rMain + 0.08;
+  float h1 = r1    - dot(v1, v1) / r1    + 0.04;
+  float h2 = r2    - dot(v2, v2) / r2    + 0.01;
+  float h3 = r3    - dot(v3, v3) / r3    - 0.01;
+  float h4 = r4    - dot(v4, v4) / r4    - 0.03;
+
+  float kh = mix(0.12, 0.24, wisp);
+  float centerH = smax(smax(smax(h0, h1, kh), smax(h2, h3, kh), kh), h4, kh);
+
+  // Find top two lobe heights for soft inter-lobe crease shading.
+  float top1 = h0;
+  float top2 = -10.0;
+  if (h1 > top1) { top2 = top1; top1 = h1; } else if (h1 > top2) { top2 = h1; }
+  if (h2 > top1) { top2 = top1; top1 = h2; } else if (h2 > top2) { top2 = h2; }
+  if (h3 > top1) { top2 = top1; top1 = h3; } else if (h3 > top2) { top2 = h3; }
+  if (h4 > top1) { top2 = top1; top1 = h4; } else if (h4 > top2) { top2 = h4; }
+  float centerValley = (1.0 - smoothstep(0.0, 0.16, top1 - top2)) * (1.0 - wisp);
+
   // Finite-difference gradient of the smooth lobe height field, rotated back to world/screen space.
   float eps = 0.045;
-  float hx = evalPuff(q + vec2(eps, 0.0), seed, wisp).y - center.y;
-  float hy = evalPuff(q + vec2(0.0, eps), seed, wisp).y - center.y;
+  float hx = puffHeight(q + vec2(eps, 0.0), c0, c1, c2, c3, c4, rMain, r1, r2, r3, r4, kh) - centerH;
+  float hy = puffHeight(q + vec2(0.0, eps), c0, c1, c2, c3, c4, rMain, r1, r2, r3, r4, kh) - centerH;
   vec2 gLobe = vec2(-hx, -hy) / eps;
   vec2 gWorld = vec2(gLobe.x * cr - gLobe.y * sr, gLobe.x * sr + gLobe.y * cr);
 
@@ -430,7 +436,7 @@ void main() {
   float under = smoothstep(0.15, 0.98, dot(p, normalize(vec2(-0.58, 0.66))));
 
   // Subtle soft crease in shaded lobe valleys (keeps sunlit cream crests crisp and clean).
-  float valley = center.z * (1.0 - sunTerm * 0.68);
+  float valley = centerValley * (1.0 - sunTerm * 0.68);
   float light = clamp(sunTerm + shadeBias - valley * 0.12 - under * 0.07, 0.0, 1.0);
 
   // Palette sampled from scene-crate-burst.webp & smoke.webp (DESIGN.md: ~3:1 contrast,

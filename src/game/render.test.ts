@@ -4,7 +4,7 @@ import { assets } from './assets';
 import type { CastLibrary } from './cast';
 import { Game } from './engine';
 import { applyMenuEffects } from './menu';
-import { GameRenderer, WorldResolution, renderFrameKey, type RenderFrameInput } from './render';
+import { GameRenderer, WorldResolution, renderFrameKey, worldFrameKey, type RenderFrameInput } from './render';
 import { Scoreboard } from './scores';
 import { stageNames } from './stage';
 
@@ -110,6 +110,33 @@ describe('renderFrameKey', () => {
     expect(renderFrameKey({ ...input, canvasHeight: 480.5 })).not.toBe(base);
     expect(renderFrameKey({ ...input, dpr: 2 })).not.toBe(base);
     expect(renderFrameKey({ ...input, epoch: 1 })).not.toBe(base);
+  });
+
+  test('worldFrameKey stays identical when only UI inputs (thumbstick or pause fade) change', () => {
+    const game = new Game(853, new Scoreboard());
+    const input = makeInput(game);
+    const w0 = worldFrameKey(input);
+    const f0 = renderFrameKey(input);
+
+    // Moving the touch Thumbstick changes renderFrameKey (UI redraw) without invalidating worldFrameKey.
+    const withStick: RenderFrameInput = {
+      ...input,
+      renderer: {
+        ...input.renderer,
+        stick: { active: true, baseX: 120, baseY: 320, knobX: 165, alpha: 1, hint: 0, nag: false },
+      },
+    };
+    expect(renderFrameKey(withStick)).not.toBe(f0);
+    expect(worldFrameKey(withStick)).toBe(w0);
+
+    // Pause overlay fade-in (`pauseOpaque`) also stays UI-only.
+    game.pauseOpaque = 0.35;
+    expect(renderFrameKey(input)).not.toBe(f0);
+    expect(worldFrameKey(input)).toBe(w0);
+
+    // Advancing a tick invalidates worldFrameKey.
+    game.tick();
+    expect(worldFrameKey(input)).not.toBe(w0);
   });
 });
 

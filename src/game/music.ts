@@ -80,10 +80,13 @@ export class GameMusic {
     if (!context || !this.destination || !this.loaded || this.starting || this.bus) return;
     this.starting = true;
     try {
+      // Decode stems sequentially to avoid an 8-way CPU/memory spike on first user tap.
       // Every stem or none: a song with a stem missing is not the song.
-      const buffers = await Promise.all(
-        this.song.stems.map(({ id }) => context.decodeAudioData(this.bytes.get(id)!.slice(0))),
-      );
+      const buffers: AudioBuffer[] = [];
+      for (const { id } of this.song.stems) {
+        if (this.context !== context || !this.destination) return;
+        buffers.push(await context.decodeAudioData(this.bytes.get(id)!.slice(0)));
+      }
       if (this.context !== context || !this.destination) return;
       const now = context.currentTime;
       const bus = context.createGain();

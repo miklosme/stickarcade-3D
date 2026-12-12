@@ -581,6 +581,8 @@ function lowerCorePos(t: number): THREE.Vector3 {
  *   14..27 : 14 Small spray & splash droplets (impact spray, upper trail, lower & landing splashes)
  */
 const fieldCache = new Map<number, BeanDeathField>();
+const meleeFieldCache = new Map<string, BeanDeathField>();
+const MAX_MELEE_FIELD_CACHE = 64;
 
 /**
  * The ink field of one death frame. The game only asks for whole frames, twice a frame for each
@@ -588,10 +590,23 @@ const fieldCache = new Map<number, BeanDeathField>();
  * treat the result as read-only.
  */
 export function beanDeathField(frame: number, flightDistance = DEFAULT_BEAN_UPPER_FLIGHT): BeanDeathField {
+  if (!Number.isInteger(frame)) return computeBeanDeathField(frame, flightDistance);
   const isDefault = Math.abs(flightDistance - DEFAULT_BEAN_UPPER_FLIGHT) < 1e-6;
-  if (!isDefault || !Number.isInteger(frame)) return computeBeanDeathField(frame, flightDistance);
-  let field = fieldCache.get(frame);
-  if (!field) fieldCache.set(frame, (field = computeBeanDeathField(frame, DEFAULT_BEAN_UPPER_FLIGHT)));
+  if (isDefault) {
+    let field = fieldCache.get(frame);
+    if (!field) fieldCache.set(frame, (field = computeBeanDeathField(frame, DEFAULT_BEAN_UPPER_FLIGHT)));
+    return field;
+  }
+  const key = `${frame}:${Math.round(flightDistance * 1000)}`;
+  let field = meleeFieldCache.get(key);
+  if (!field) {
+    if (meleeFieldCache.size >= MAX_MELEE_FIELD_CACHE) {
+      const oldest = meleeFieldCache.keys().next().value;
+      if (oldest !== undefined) meleeFieldCache.delete(oldest);
+    }
+    field = computeBeanDeathField(frame, flightDistance);
+    meleeFieldCache.set(key, field);
+  }
   return field;
 }
 

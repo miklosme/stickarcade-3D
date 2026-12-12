@@ -48,6 +48,8 @@ export function prepareModel(root: THREE.Object3D, spec: RigSpec): Rest {
     shape.position.set(0, 0, 0);
     shape.quaternion.copy(bone.frame).invert();
     shape.scale.set(1, 1, 1);
+    shape.matrixAutoUpdate = false;
+    shape.updateMatrix();
     stretch.add(shape);
   }
   root.updateWorldMatrix(true, true);
@@ -190,12 +192,18 @@ function smoothPoses(
   return out;
 }
 
+export interface BakeOptions {
+  /** Only bake whole-frame keyframes (skips sub-frame `smooth` interpolation not read by `steppedClipTime`). */
+  stepped?: boolean;
+}
+
 /** Solves every frame of one animation and bakes the result into a clip. */
 export function bakeAnimation(
   character: Character,
   rest: Rest,
   name: string,
   mode: DepthMode,
+  options?: BakeOptions,
 ): BakedAnimation {
   const sprite = assets.sprites[name]!;
   const frames = character.rig.animations[name]!;
@@ -220,7 +228,8 @@ export function bakeAnimation(
   let times = keys.map((_, i) => i);
   const smooth = rest.spec.smooth?.[name];
   if (smooth) {
-    const curve = smoothPoses(character, name, loops, looping, smooth);
+    const smoothSpec = options?.stepped ? { ...smooth, steps: 1 } : smooth;
+    const curve = smoothPoses(character, name, loops, looping, smoothSpec);
     keys = curve.map(({ time, pose }) =>
       solvePose(rest, pose, origin, mode, character.rig.frameMeta?.[name]?.[Math.floor(time) % count]),
     );

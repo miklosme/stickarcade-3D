@@ -35,7 +35,16 @@ import { REST_FACE, type FacePose } from './face';
 import type { Daylight } from './daylight';
 import type { Actor } from './engine';
 import type { PropDef } from './cast-props';
-import { glintSlide, glowLightsFor, sunDirection, TREE_SHADE, treeShadeUv, type GlowLight } from './light';
+import {
+  applyMergedFrame,
+  disposeMergedBatches,
+  mergeRigidParts,
+  snapshotMergedBatches,
+  unionMergedBounds,
+  type CachedBatchFrame,
+  type MergedBatch,
+} from './cast-merge';
+import { glintSlide, glowLightsForInto, sunDirectionInto, TREE_SHADE, treeShadeUv, type GlowLight } from './light';
 
 export interface PreparedModel {
   id: string;
@@ -117,9 +126,10 @@ const castLight = {
   uCastPx: { value: new THREE.Vector3(1, 1, HEIGHT) },
   /** How far the metal's glint streaks have slid, in game px. */
   uCastGlint: { value: 0 },
-  /** The two glow lights that reach the actor: place on screen and radius; colour. */
+  /** The two glow lights that reach the actor: place on screen and radius; colour; count. */
   uCastGlowPos: { value: [new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, 1)] },
   uCastGlowColor: { value: [new THREE.Vector3(), new THREE.Vector3()] },
+  uCastGlowCount: { value: 0 },
   /** The Immortal Stickman's own light (cast-aura.ts): its colour at the body's edges, and strength. */
   uCastBodyGlow: { value: new THREE.Vector4() },
   /** The bonus aura's light on the Stickman's edges: colour, and strength. */
@@ -152,16 +162,28 @@ interface ModelInstance {
   actions: Map<string, THREE.AnimationAction>;
   activeSprite: string | null;
   activeAction: THREE.AnimationAction | null;
+  activeClipT: number;
   /** Contour shells (src/game/cast-contour.ts); empty for models without the contour. */
   contour: ContourShell[];
   /** Contour shell meshes skipped when measuring model bounds (extrusion is added in world XY). */
   contourMeshes: Set<THREE.Object3D>;
+  /** Rigid parts merged by material into single draw calls (`src/game/cast-merge.ts`). */
+  mergedBatches: MergedBatch[];
+  /** Nodes driven by `.scale` animation tracks, toggled `visible = false` when collapsed to zero. */
+  scaleVisNodes: THREE.Object3D[];
+  /** Cached `crate` pivot node for falling-crate tumble (null for non-crate models). */
+  crateNode: THREE.Object3D | null;
   /** The stickman's eye parts (src/game/cast-face.ts); null for every other model. */
   face: FaceRig | null;
   clipPlane: THREE.Plane;
   materials: MaterialSlot[];
   appliedColor: number;
   appliedCrateId: number;
+}
+
+interface CachedFrameData {
+  box: THREE.Box3;
+  batches: CachedBatchFrame[];
 }
 
 const STICKMAN_ID = 'models/stickman';
@@ -180,6 +202,7 @@ const TEMP_LOCAL_BOX = new THREE.Box3();
 const TEMP_PREV_SCISSOR = new THREE.Vector4();
 const TEMP_BODY_RECT: ScissorRect = { x: 0, y: 0, w: 0, h: 0 };
 const TEMP_CLEAR_RECT: ScissorRect = { x: 0, y: 0, w: 0, h: 0 };
+const TEMP_GLOW_PAIR: [GlowLight | null, GlowLight | null] = [null, null];
 
 function setTargetScissor(target: THREE.WebGLRenderTarget, rect: ScissorRect) {
   target.scissor.set(rect.x, rect.y, rect.w, rect.h);
@@ -329,6 +352,7 @@ uniform vec3 uCastShade;
 uniform vec3 uCastPx;
 uniform vec3 uCastGlowPos[ 2 ];
 uniform vec3 uCastGlowColor[ 2 ];
+uniform int uCastGlowCount;
 uniform vec4 uCastBodyGlow;
 uniform vec4 uCastAuraRim;
 varying float vCastFlat;
@@ -342,14 +366,15 @@ vec2 castPx = vec2( gl_FragCoord.x * uCastPx.x, uCastPx.z - gl_FragCoord.y * uCa
 float castSun = 1.0;
 if ( uCastShade.x > 0.0 ) {
   vec2 castUv = vec2( castPx.x * uCastShadeAt.x + uCastShadeAt.y, castPx.y * uCastShadeAt.z + uCastShadeAt.w );
-  vec2 castTap = uCastShade.yz;
-  float castCover = texture2D( uCastShadeMap, castUv, 2.5 ).a * 2.0
-    + texture2D( uCastShadeMap, castUv + vec2( castTap.x, 0.0 ), 2.5 ).a
-    + texture2D( uCastShadeMap, castUv - vec2( castTap.x, 0.0 ), 2.5 ).a
-    + texture2D( uCastShadeMap, castUv + vec2( 0.0, castTap.y ), 2.5 ).a
-    + texture2D( uCastShadeMap, castUv - vec2( 0.0, castTap.y ), 2.5 ).a;
-  vec2 castIn = step( vec2( 0.0 ), castUv ) * step( castUv, vec2( 1.0 ) );
-  castSun = 1.0 - uCastShade.x * castCover / 6.0 * castIn.x * castIn.y;
+  if ( castUv.x >= 0.0 && castUv.x <= 1.0 && castUv.y >= 0.0 && castUv.y <= 1.0 ) {
+    vec2 castTap = uCastShade.yz;
+    float castCover = texture2D( uCastShadeMap, castUv, 2.5 ).a * 2.0
+      + texture2D( uCastShadeMap, castUv + vec2( castTap.x, 0.0 ), 2.5 ).a
+      + texture2D( uCastShadeMap, castUv - vec2( castTap.x, 0.0 ), 2.5 ).a
+      + texture2D( uCastShadeMap, castUv + vec2( 0.0, castTap.y ), 2.5 ).a
+      + texture2D( uCastShadeMap, castUv - vec2( 0.0, castTap.y ), 2.5 ).a;
+    castSun = 1.0 - uCastShade.x * castCover / 6.0;
+  }
 }
 `;
 
@@ -483,14 +508,17 @@ const CAST_RIM_FRAGMENT_GLSL = /* glsl */ `
   // the light, and a little of the light on the surface itself. A thing without a rim (the eyes)
   // takes none.
   float castGlowOn = step( 0.001, uRimParams.w ) * ( 1.0 - vCastFlat );
-  for ( int i = 0; i < 2; i ++ ) {
-    vec3 castGlow = uCastGlowPos[ i ];
-    vec2 castTo = vec2( castGlow.x - castPx.x, castPx.y - castGlow.y );
-    float castReach = 1.0 / ( 1.0 + 3.0 * dot( castTo, castTo ) / ( castGlow.z * castGlow.z ) );
-    float castFace = dot( geometryNormal, normalize( vec3( castTo, castGlow.z * 0.45 ) ) );
-    float castGlowRim = pow( 1.0 - castNdv, 2.0 ) * smoothstep( 0.0, 0.7, castFace );
-    outgoingLight += uCastGlowColor[ i ] * castReach * castGlowOn
-      * ( castGlowRim * 2.45 + (diffuseColor.rgb + .025) * max( castFace, 0.0 ) * .68 );
+  if ( uCastGlowCount > 0 && castGlowOn > 0.0 ) {
+    for ( int i = 0; i < 2; i ++ ) {
+      if ( i >= uCastGlowCount ) break;
+      vec3 castGlow = uCastGlowPos[ i ];
+      vec2 castTo = vec2( castGlow.x - castPx.x, castPx.y - castGlow.y );
+      float castReach = 1.0 / ( 1.0 + 3.0 * dot( castTo, castTo ) / ( castGlow.z * castGlow.z ) );
+      float castFace = dot( geometryNormal, normalize( vec3( castTo, castGlow.z * 0.45 ) ) );
+      float castGlowRim = pow( 1.0 - castNdv, 2.0 ) * smoothstep( 0.0, 0.7, castFace );
+      outgoingLight += uCastGlowColor[ i ] * castReach * castGlowOn
+        * ( castGlowRim * 2.45 + (diffuseColor.rgb + .025) * max( castFace, 0.0 ) * .68 );
+    }
   }
   // The Stickman's auras (cast-aura.ts). Immortal, he is a light: a white-hot core that keeps a
   // little of its shading, so the head stays round, going to the glow's colour at the edges, past
@@ -852,6 +880,33 @@ function disposeObjectTree(object: THREE.Object3D, disposeGeometry: boolean) {
   for (const m of materials) m.dispose();
 }
 
+function patchSkeletonUploadDedup(skeleton: THREE.Skeleton) {
+  let prevMatrices: Float32Array | null = null;
+  const origUpdate = skeleton.update.bind(skeleton);
+  skeleton.update = () => {
+    origUpdate();
+    const cur = skeleton.boneMatrices;
+    if (!cur) return;
+    let changed = !prevMatrices || prevMatrices.length !== cur.length;
+    if (!changed) {
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] !== prevMatrices![i]) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      if (!prevMatrices || prevMatrices.length !== cur.length) {
+        prevMatrices = new Float32Array(cur.length);
+      }
+      prevMatrices.set(cur);
+    } else if (skeleton.boneTexture) {
+      skeleton.boneTexture.needsUpdate = false;
+    }
+  };
+}
+
 function cloneInstance(model: PreparedModel): ModelInstance {
   const wrapper = new THREE.Group();
   const root = SkeletonUtils.clone(model.template);
@@ -866,7 +921,10 @@ function cloneInstance(model: PreparedModel): ModelInstance {
 
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if ((o as THREE.SkinnedMesh).isSkinnedMesh) o.frustumCulled = false;
+    if ((o as THREE.SkinnedMesh).isSkinnedMesh) {
+      o.frustumCulled = false;
+      patchSkeletonUploadDedup((o as THREE.SkinnedMesh).skeleton);
+    }
     if (!mesh.isMesh) return;
     // The eyes have their own material, so that they stay dark when the shield whitens the body.
     const isStickmanEye = model.id === STICKMAN_ID && [mesh.material].flat().some((m) => m.name === 'eye');
@@ -899,7 +957,23 @@ function cloneInstance(model: PreparedModel): ModelInstance {
   const shade = CONTOUR_MODELS.get(model.id);
   const contour = shade === undefined ? [] : addContour(root, shade);
   const contourMeshes = new Set<THREE.Object3D>(contour.map((c) => c.mesh));
+  const mergedBatches = mergeRigidParts(wrapper, root, contour, contourMeshes);
+  const mergedNodes = new Set<THREE.Object3D>();
+  for (const batch of mergedBatches) for (const part of batch.parts) mergedNodes.add(part.node);
 
+  // Track every animated node driven by a `.scale` track (excluding merged holders which are
+  // handled per-part in `snapshotMergedBatches`) so collapsed parts skip submission & bone uploads.
+  const scaleVisSet = new Set<THREE.Object3D>();
+  for (const anim of model.clips.values()) {
+    for (const track of anim.clip.tracks) {
+      if (!track.name.endsWith('.scale')) continue;
+      const nodeName = track.name.slice(0, -6);
+      const node = root.getObjectByName(nodeName);
+      if (node && node.visible && !mergedNodes.has(node)) scaleVisSet.add(node);
+    }
+  }
+
+  wrapper.visible = false;
   return {
     model,
     wrapper,
@@ -908,14 +982,27 @@ function cloneInstance(model: PreparedModel): ModelInstance {
     actions: new Map(),
     activeSprite: null,
     activeAction: null,
+    activeClipT: -1,
     contour,
     contourMeshes,
+    mergedBatches,
+    scaleVisNodes: [...scaleVisSet],
+    crateNode: model.id === CRATE_ID ? (root.getObjectByName('crate') ?? null) : null,
     face: model.id === STICKMAN_ID ? findFaceRig(root) : null,
     clipPlane,
     materials,
     appliedColor: -1,
     appliedCrateId: -1,
   };
+}
+
+function syncScaleVisibility(inst: ModelInstance) {
+  const nodes = inst.scaleVisNodes;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    const s = node.scale;
+    node.visible = !(Math.abs(s.x) <= 0.002 && Math.abs(s.y) <= 0.002 && Math.abs(s.z) <= 0.002);
+  }
 }
 
 function applyAppearance(inst: ModelInstance, color: number) {
@@ -1032,20 +1119,18 @@ export class CastRenderer {
   private beanInk = new BeanInkRenderer((mat) => prepareCastMaterial(mat, 'models/bean', false));
   private aura = new CastAura();
 
-  private bound = new Map<Actor, ModelInstance>();
-  private free = new Map<string, ModelInstance[]>();
-  /** One instance per model for draws of no actor. */
-  private unbound = new Map<string, ModelInstance>();
-  private usedThisFrame = new Set<Actor>();
+  /** One shared instance per model (each actor is rendered alone, so no per-actor cloning needed). */
+  private instances = new Map<string, ModelInstance>();
   private loops = new WeakMap<Actor, { sprite: string; frame: number; loop: number }>();
-  /** Cached model-space 3D bounds per stepped animation keyframe, measured lazily on first use. */
-  private frameBounds = new WeakMap<BakedAnimation, Map<number, THREE.Box3>>();
-  /** Cached model-space 3D bounds for rigid props (no animation clips), measured lazily on first use. */
-  private propBounds = new WeakMap<PreparedModel, THREE.Box3>();
+  /** Cached model-space 3D bounds & merged part matrices per stepped animation keyframe. */
+  private frameData = new WeakMap<BakedAnimation, Map<number, CachedFrameData>>();
+  /** Cached model-space 3D bounds & merged part matrices for rigid props (no animation clips). */
+  private propData = new WeakMap<PreparedModel, CachedFrameData>();
   /** The light of the frame being drawn; null draws the Cast lit as the Stage is painted. */
   private light: CastLight | null = null;
   private key = new THREE.DirectionalLight(SUN.color, 3.42);
   private fill = new THREE.HemisphereLight(0xd8e8f4, 0x7c7b72, 0.5);
+  private lastCameraRight = VIEW_WIDTH;
 
   constructor() {
     this.camera.position.set(0, 0, 300);
@@ -1053,7 +1138,11 @@ export class CastRenderer {
     // One directional light for both sun and moon keeps the jelly's round highlight single.
     this.key.position.set(220, 380, 300);
     this.scene.add(this.fill, this.key);
+    this.beanInk.wrapper.visible = false;
+    this.scene.add(this.beanInk.wrapper);
     this.scene.environmentIntensity = 0.62;
+    this.scene.matrixWorldAutoUpdate = false;
+    this.scene.updateMatrixWorld(true);
 
     this.compositeMaterial = new THREE.ShaderMaterial({
       vertexShader: compositeVertex,
@@ -1072,6 +1161,8 @@ export class CastRenderer {
     const quad = new THREE.Mesh(this.compositeGeometry, this.compositeMaterial);
     quad.frustumCulled = false;
     this.compositeScene.add(quad);
+    this.compositeScene.matrixWorldAutoUpdate = false;
+    this.compositeScene.updateMatrixWorld(true);
   }
 
   private ensureGpu(gl: THREE.WebGLRenderer, width: number, height: number) {
@@ -1095,6 +1186,11 @@ export class CastRenderer {
         type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
         depthBuffer: true,
         stencilBuffer: false,
+        // Depth is never read after an actor's pass; skipping resolve saves 4.1 MB VRAM,
+        // removes 7,700+ depth blits and lets mobile tile GPUs discard MSAA buffers on-chip.
+        resolveDepthBuffer: false,
+        storeMultisampledDepthBuffer: false,
+        storeMultisampledColorBuffer: false,
         samples,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
@@ -1118,40 +1214,17 @@ export class CastRenderer {
     return prev.loop;
   }
 
-  private acquire(model: PreparedModel, actor: Actor | null): ModelInstance {
-    if (!actor) {
-      let inst = this.unbound.get(model.id);
-      if (!inst) {
-        inst = cloneInstance(model);
-        this.unbound.set(model.id, inst);
-      }
-      return inst;
+  private getInstance(model: PreparedModel): ModelInstance {
+    let inst = this.instances.get(model.id);
+    if (!inst) {
+      inst = cloneInstance(model);
+      this.scene.add(inst.wrapper);
+      this.instances.set(model.id, inst);
     }
-    this.usedThisFrame.add(actor);
-    const existing = this.bound.get(actor);
-    if (existing) {
-      if (existing.model.id === model.id) return existing;
-      // Actor changed to a sprite belonging to a different model: recycle the old instance.
-      this.recycle(existing);
-      this.bound.delete(actor);
-    }
-    const bucket = this.free.get(model.id);
-    const inst = bucket?.pop() ?? cloneInstance(model);
-    this.bound.set(actor, inst);
     return inst;
   }
 
-  private recycle(inst: ModelInstance) {
-    let bucket = this.free.get(inst.model.id);
-    if (!bucket) {
-      bucket = [];
-      this.free.set(inst.model.id, bucket);
-    }
-    bucket.push(inst);
-  }
-
   beginFrame(light: CastLight | null = null) {
-    this.usedThisFrame.clear();
     this.light = light;
     const u = castLight;
     const { night = 0, dusk = 0, noon = 0, strength = 1 } = light?.daylight ?? {};
@@ -1191,68 +1264,85 @@ export class CastRenderer {
       light = this.light;
     u.uCastPx.value.set(logicalWidth / target.width, HEIGHT / target.height, HEIGHT);
     const aura = draw.aura;
-    u.uCastBodyGlow.value.set(...AURA.immortal.halo, aura ? clamp(aura.immortal, 0, 1) * 0.85 : 0);
-    u.uCastAuraRim.value.set(...AURA.bonus.mid, aura ? clamp(aura.bonus, 0, 1) * 1.4 : 0);
-    const lights = light ? glowLightsFor(light.glow, draw.actor, draw.x, draw.y - 45) : [];
-    for (let i = 0; i < 2; i++) {
-      const l = lights[i];
-      u.uCastGlowPos.value[i]!.set(l?.x ?? 0, l?.y ?? 0, l?.radius ?? 1);
-      u.uCastGlowColor.value[i]!.set(...(l?.color ?? [0, 0, 0]));
+    if (aura) {
+      const ih = AURA.immortal.halo;
+      const bm = AURA.bonus.mid;
+      u.uCastBodyGlow.value.set(ih[0], ih[1], ih[2], clamp(aura.immortal, 0, 1) * 0.85);
+      u.uCastAuraRim.value.set(bm[0], bm[1], bm[2], clamp(aura.bonus, 0, 1) * 1.4);
+    } else {
+      u.uCastBodyGlow.value.w = 0;
+      u.uCastAuraRim.value.w = 0;
+    }
+    const glowCount = light ? glowLightsForInto(light.glow, draw.actor, draw.x, draw.y - 45, TEMP_GLOW_PAIR) : 0;
+    u.uCastGlowCount.value = glowCount;
+    for (let i = 0; i < glowCount; i++) {
+      const l = TEMP_GLOW_PAIR[i]!;
+      u.uCastGlowPos.value[i]!.set(l.x, l.y, l.radius);
+      const c = l.color;
+      u.uCastGlowColor.value[i]!.set(c[0], c[1], c[2]);
     }
     if (!light) {
       this.key.position.set(220, 380, 300);
+      this.key.updateMatrixWorld();
       u.uCastSunDir.value.set(0.42, 0.86, 0.28).normalize();
       u.uCastGlint.value = 0;
       return;
     }
     // the light of the actor's middle: a thing of the Cast is small beside its distance to the sun
-    u.uCastSunDir.value.set(...sunDirection(draw.x, draw.y - 45, light.width, light.daylight));
+    sunDirectionInto(draw.x, draw.y - 45, light.width, light.daylight, u.uCastSunDir.value);
     // Keep a frontal component on the key so the face reads under a high sun.
     const direction = u.uCastSunDir.value;
     this.key.position.set(direction.x, direction.y, direction.z + 0.38);
+    this.key.updateMatrixWorld();
     u.uCastGlint.value = glintSlide(draw.x, draw.y, light.width, light.daylight);
   }
 
   endFrame() {
-    for (const [actor, inst] of this.bound) {
-      if (!this.usedThisFrame.has(actor)) {
-        this.bound.delete(actor);
-        this.recycle(inst);
-      }
-    }
+    // Shared instances stay warm across frames; nothing to recycle.
   }
 
-  private boundsFor(inst: ModelInstance, anim: BakedAnimation | null, time: number): THREE.Box3 {
+  private measureAndSnapshot(inst: ModelInstance): CachedFrameData {
+    inst.wrapper.position.set(0, 0, 0);
+    inst.wrapper.rotation.order = 'XYZ';
+    inst.wrapper.rotation.set(0, 0, 0);
+    inst.wrapper.scale.set(1, 1, 1);
+    inst.wrapper.updateMatrixWorld(true);
+    const box = measureModelBounds(inst.root, inst.contourMeshes);
+    if (inst.mergedBatches.length > 0) unionMergedBounds(inst.mergedBatches, inst.root, box);
+    if (inst.face && !box.isEmpty()) box.expandByScalar(FACE_SLACK);
+    const batches =
+      inst.mergedBatches.length > 0 ? snapshotMergedBatches(inst.mergedBatches, inst.wrapper, inst.root) : [];
+    return { box, batches };
+  }
+
+  private frameDataFor(inst: ModelInstance, anim: BakedAnimation | null, time: number): CachedFrameData {
     if (anim) {
-      let byTime = this.frameBounds.get(anim);
+      let byTime = this.frameData.get(anim);
       if (!byTime) {
         byTime = new Map();
-        this.frameBounds.set(anim, byTime);
+        this.frameData.set(anim, byTime);
       }
-      let box = byTime.get(time);
-      if (!box) {
-        inst.wrapper.position.set(0, 0, 0);
-        inst.wrapper.rotation.order = 'XYZ';
-        inst.wrapper.rotation.set(0, 0, 0);
-        inst.wrapper.scale.set(1, 1, 1);
-        inst.wrapper.updateMatrixWorld(true);
-        box = measureModelBounds(inst.root, inst.contourMeshes);
-        if (inst.face && !box.isEmpty()) box.expandByScalar(FACE_SLACK);
-        byTime.set(time, box);
+      let data = byTime.get(time);
+      if (!data) {
+        data = this.measureAndSnapshot(inst);
+        byTime.set(time, data);
       }
-      return box;
+      return data;
     }
-    let box = this.propBounds.get(inst.model);
-    if (!box) {
-      inst.wrapper.position.set(0, 0, 0);
-      inst.wrapper.rotation.order = 'XYZ';
-      inst.wrapper.rotation.set(0, 0, 0);
-      inst.wrapper.scale.set(1, 1, 1);
-      inst.wrapper.updateMatrixWorld(true);
-      box = measureModelBounds(inst.root, inst.contourMeshes);
-      this.propBounds.set(inst.model, box);
+    let data = this.propData.get(inst.model);
+    if (!data) {
+      data = this.measureAndSnapshot(inst);
+      this.propData.set(inst.model, data);
     }
-    return box;
+    return data;
+  }
+
+  private syncCamera(logicalWidth: number) {
+    if (this.lastCameraRight !== logicalWidth) {
+      this.lastCameraRight = logicalWidth;
+      this.camera.right = logicalWidth;
+      this.camera.updateProjectionMatrix();
+    }
   }
 
   private compositeScissored(
@@ -1298,7 +1388,6 @@ export class CastRenderer {
 
     this.ensureGpu(gl, worldTarget.width, worldTarget.height);
     const target = this.castTarget!;
-    this.lightActor(draw, logicalWidth, target);
 
     // Bean death (`s_bean_die`): render the procedural two-sphere ink field through the 3D
     // smooth-union metaball shader so the spheres merge, neck and disintegrate in the bean's rubber.
@@ -1329,42 +1418,47 @@ export class CastRenderer {
         TEMP_BODY_RECT,
       );
       if (isEmptyRect(bodyRect)) return;
+      this.lightActor(draw, logicalWidth, target);
       const clearRect = expandRect(bodyRect, 1, 1, 1, 1, target.width, target.height, TEMP_CLEAR_RECT);
-      this.camera.right = logicalWidth;
-      this.camera.updateProjectionMatrix();
-      this.scene.add(this.beanInk.wrapper);
+      this.syncCamera(logicalWidth);
+      this.beanInk.wrapper.visible = true;
       setTargetScissor(target, clearRect);
       gl.setRenderTarget(target);
       gl.setClearColor(0x000000, 0);
       gl.clear(true, true, false);
       gl.render(this.scene, this.camera);
-      this.scene.remove(this.beanInk.wrapper);
+      this.beanInk.wrapper.visible = false;
       resetTargetScissor(target);
       this.compositeScissored(gl, worldTarget, bodyRect, alpha);
       return;
     }
 
-    const inst = this.acquire(model, draw.actor);
+    const inst = this.getInstance(model);
     let clipT = 0;
     if (anim) {
-      if (inst.activeSprite !== draw.sprite) {
-        inst.activeAction?.stop();
-        let action = inst.actions.get(draw.sprite);
-        if (!action) {
-          action = inst.mixer.clipAction(anim.clip);
-          inst.actions.set(draw.sprite, action);
-        }
-        action.reset().play();
-        inst.activeAction = action;
-        inst.activeSprite = draw.sprite;
-      }
       clipT = steppedClipTime(anim, pos, loop);
-      inst.activeAction!.time = clipT;
-      inst.mixer.update(0);
+      if (inst.activeSprite !== draw.sprite || inst.activeClipT !== clipT) {
+        if (inst.activeSprite !== draw.sprite) {
+          inst.activeAction?.stop();
+          let action = inst.actions.get(draw.sprite);
+          if (!action) {
+            action = inst.mixer.clipAction(anim.clip);
+            inst.actions.set(draw.sprite, action);
+          }
+          action.reset().play();
+          inst.activeAction = action;
+          inst.activeSprite = draw.sprite;
+        }
+        inst.activeAction!.time = clipT;
+        inst.mixer.update(0);
+        inst.activeClipT = clipT;
+        syncScaleVisibility(inst);
+      }
     }
 
-    // Measure/fetch untumbled model-space bounds before applying face gaze or crate tumble.
-    const localBox = this.boundsFor(inst, anim, clipT);
+    // Measure/fetch untumbled model-space bounds & merged part matrices before applying face gaze or crate tumble.
+    const data = this.frameDataFor(inst, anim, clipT);
+    const localBox = data.box;
 
     // The stickman's eyes take the expression, and the face ball turns with his gaze. The mixer
     // owns the face's turn, so it is given back after the draw.
@@ -1384,7 +1478,7 @@ export class CastRenderer {
         }
       }
       if (draw.actor && !draw.actor.kicked && draw.actor.vy > 0 && draw.y < GROUND) {
-        const crateNode = inst.root.getObjectByName('crate');
+        const crateNode = inst.crateNode;
         if (crateNode) {
           tumbledCrate = crateNode;
           TEMP_SAVED_QUAT.copy(crateNode.quaternion);
@@ -1436,6 +1530,23 @@ export class CastRenderer {
       if (inst.face) releaseFace(inst.face);
       return;
     }
+    if (inst.mergedBatches.length > 0) {
+      const edgeClipped =
+        bodyRect.x <= 0 ||
+        bodyRect.x + bodyRect.w >= target.width ||
+        bodyRect.y <= 0 ||
+        bodyRect.y + bodyRect.h >= target.height;
+      applyMergedFrame(
+        inst.mergedBatches,
+        data.batches,
+        inst.wrapper.matrixWorld,
+        logicalWidth,
+        HEIGHT,
+        edgeClipped,
+      );
+    }
+
+    this.lightActor(draw, logicalWidth, target);
 
     // The aura's blurs read the whole target and reach far beyond the body, so the one actor that
     // carries an aura keeps full-screen passes.
@@ -1451,19 +1562,17 @@ export class CastRenderer {
     }
 
     applyAppearance(inst, draw.color);
-
-    this.camera.right = logicalWidth;
-    this.camera.updateProjectionMatrix();
+    this.syncCamera(logicalWidth);
 
     // Render this actor alone into the MSAA HDR target (exact self-occlusion, zero interpenetration).
     // Scissoring `target` limits the clear, mesh draw, and WebGL 2 MSAA resolve (`blitFramebuffer`).
-    this.scene.add(inst.wrapper);
+    inst.wrapper.visible = true;
     if (!hasAura) setTargetScissor(target, clearRect);
     gl.setRenderTarget(target);
     gl.setClearColor(0x000000, 0);
     gl.clear(true, true, false);
     gl.render(this.scene, this.camera);
-    this.scene.remove(inst.wrapper);
+    inst.wrapper.visible = false;
     resetTargetScissor(target);
     if (tumbledCrate) tumbledCrate.quaternion.copy(TEMP_SAVED_QUAT);
     if (inst.face) releaseFace(inst.face);
@@ -1475,21 +1584,10 @@ export class CastRenderer {
     this.compositeScissored(gl, worldTarget, bodyRect, alpha);
   }
 
-  private pooledInstance(model: PreparedModel): ModelInstance {
-    const free = this.free.get(model.id)?.[0];
-    if (free) return free;
-    const unbound = this.unbound.get(model.id);
-    if (unbound) return unbound;
-    for (const inst of this.bound.values()) if (inst.model.id === model.id) return inst;
-    const inst = cloneInstance(model);
-    this.recycle(inst);
-    return inst;
-  }
-
   /**
    * Incremental warm-up steps for every Cast shader program: stage PMREM + castTarget + composite,
-   * bean death ink, Stickman auras, and one step per loaded model (keeping each pre-cloned instance
-   * in the free pool so its compiled programs stay referenced and ready for reuse).
+   * bean death ink, Stickman auras, and one step per loaded model (keeping each shared instance
+   * ready for reuse).
    */
   warmupSteps(
     gl: THREE.WebGLRenderer,
@@ -1506,35 +1604,44 @@ export class CastRenderer {
         this.ensureGpu(gl, worldTarget.width, worldTarget.height);
         gl.localClippingEnabled = true;
         gl.setRenderTarget(this.castTarget);
-        return [compileVisible(gl, this.beanInk.wrapper, this.camera, this.scene)];
+        this.beanInk.wrapper.visible = true;
+        try {
+          return [compileVisible(gl, this.beanInk.wrapper, this.camera, this.scene)];
+        } finally {
+          this.beanInk.wrapper.visible = false;
+        }
       },
       () => this.aura.warmup(gl, worldTarget),
     ];
     for (const model of library.models.values()) {
       if (CONTOUR_MODELS.has(model.id)) {
         steps.push(() => {
-          this.pooledInstance(model);
+          this.getInstance(model);
           return [];
         });
       }
       steps.push(() => {
         this.ensureGpu(gl, worldTarget.width, worldTarget.height);
-        const inst = this.pooledInstance(model);
+        const inst = this.getInstance(model);
         gl.localClippingEnabled = true;
         gl.setRenderTarget(this.castTarget);
-        return [compileVisible(gl, inst.wrapper, this.camera, this.scene)];
+        inst.wrapper.visible = true;
+        try {
+          return [compileVisible(gl, inst.wrapper, this.camera, this.scene)];
+        } finally {
+          inst.wrapper.visible = false;
+        }
       });
     }
     return steps;
   }
 
   dispose() {
-    for (const inst of this.bound.values()) disposeObjectTree(inst.root, false);
-    for (const bucket of this.free.values()) for (const inst of bucket) disposeObjectTree(inst.root, false);
-    for (const inst of this.unbound.values()) disposeObjectTree(inst.root, false);
-    this.bound.clear();
-    this.free.clear();
-    this.unbound.clear();
+    for (const inst of this.instances.values()) {
+      disposeMergedBatches(inst.mergedBatches);
+      disposeObjectTree(inst.wrapper, false);
+    }
+    this.instances.clear();
     this.castTarget?.dispose();
     this.castTarget = null;
     this.canvas?.removeEventListener('webglcontextrestored', this.dropEnvironment);

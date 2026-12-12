@@ -186,17 +186,89 @@ export function glowLights(g: Game): GlowLight[] {
 /** How strong a glow light is at a distance: 1 at the light, a quarter at its radius. */
 export const glowFalloff = (distance: number, radius: number) => 1 / (1 + 3 * (distance / radius) ** 2);
 
+/** Zero-allocation version of `sunDirection` writing directly into an `out` vector. */
+export function sunDirectionInto(
+  x: number,
+  y: number,
+  width: number,
+  daylight: Daylight | undefined,
+  out: { set(x: number, y: number, z: number): unknown },
+) {
+  const sx = daylight ? daylight.x : (SUN.x * width) / stage.layers.sky!.w;
+  const sy = daylight ? daylight.y : SUN.y;
+  const dx = sx - x,
+    dy = y - sy,
+    len = Math.max(SUN.disc, Math.hypot(dx, dy));
+  const turn = SUN_TURN * (daylight?.strength ?? 1);
+  const xKey = PAINTED[0] + ((dx / len) * SUN_FLAT - PAINTED[0]) * turn;
+  const yKey = PAINTED[1] + (Math.max(dy / len, 0.25) * SUN_FLAT - PAINTED[1]) * turn;
+  const n = Math.hypot(xKey, yKey, PAINTED[2]);
+  out.set(xKey / n, yKey / n, PAINTED[2] / n);
+}
+
 /** The two lights that reach a thing at this place most strongly, leaving out its own. */
 export function glowLightsFor(lights: GlowLight[], self: Actor | null, x: number, y: number): GlowLight[] {
   if (!lights.length) return lights;
-  const reach = (l: GlowLight) => Math.max(...l.color) * glowFalloff(Math.hypot(l.x - x, l.y - y), l.radius);
-  return lights
-    .filter((l) => l.source !== self)
-    .map((l) => ({ l, r: reach(l) }))
-    .filter((e) => e.r > 0.02)
-    .sort((a, b) => b.r - a.r)
-    .slice(0, 2)
-    .map((e) => e.l);
+  let first: GlowLight | null = null;
+  let firstR = 0.02;
+  let second: GlowLight | null = null;
+  let secondR = 0.02;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i]!;
+    if (l.source === self) continue;
+    const dx = l.x - x;
+    const dy = l.y - y;
+    const c = l.color;
+    const maxC = c[0] > c[1] ? (c[0] > c[2] ? c[0] : c[2]) : c[1] > c[2] ? c[1] : c[2];
+    const r = maxC / (1 + (3 * (dx * dx + dy * dy)) / (l.radius * l.radius));
+    if (r > firstR) {
+      second = first;
+      secondR = firstR;
+      first = l;
+      firstR = r;
+    } else if (r > secondR) {
+      second = l;
+      secondR = r;
+    }
+  }
+  if (!first) return [];
+  return second ? [first, second] : [first];
+}
+
+/** Zero-allocation top-2 glow light selector writing into a 2-slot tuple and returning the count (0..2). */
+export function glowLightsForInto(
+  lights: GlowLight[],
+  self: Actor | null,
+  x: number,
+  y: number,
+  out: [GlowLight | null, GlowLight | null],
+): number {
+  if (!lights.length) return 0;
+  let first: GlowLight | null = null;
+  let firstR = 0.02;
+  let second: GlowLight | null = null;
+  let secondR = 0.02;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i]!;
+    if (l.source === self) continue;
+    const dx = l.x - x;
+    const dy = l.y - y;
+    const c = l.color;
+    const maxC = c[0] > c[1] ? (c[0] > c[2] ? c[0] : c[2]) : c[1] > c[2] ? c[1] : c[2];
+    const r = maxC / (1 + (3 * (dx * dx + dy * dy)) / (l.radius * l.radius));
+    if (r > firstR) {
+      second = first;
+      secondR = firstR;
+      first = l;
+      firstR = r;
+    } else if (r > secondR) {
+      second = l;
+      secondR = r;
+    }
+  }
+  out[0] = first;
+  out[1] = second;
+  return first ? (second ? 2 : 1) : 0;
 }
 
 /**
@@ -205,7 +277,7 @@ export function glowLightsFor(lights: GlowLight[], self: Actor | null, x: number
  * over it as it moves (cast.ts, the stylized metal shader). One whole pattern is 88 pixels.
  */
 export const glintSlide = (x: number, y: number, width: number, daylight?: Daylight) => {
-  const anchor = sunAt(width).x;
+  const anchor = (SUN.x * width) / stage.layers.sky!.w;
   const shift = daylight ? (daylight.x - anchor) * daylight.strength : 0;
   return (anchor + shift - x) * 0.3 + (y - GROUND) * 0.12;
 };

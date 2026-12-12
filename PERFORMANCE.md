@@ -551,3 +551,50 @@ frame drawn again (recommendation 2 undone), `phone` failed on frames drawn (3,5
 draw calls, triangles, 3D actor passes, clears, framebuffer binds and texture uploads, each about
 twice its limit. With the scissor rectangle off (recommendation 4 undone), `software` failed on GPU
 time per tick (280 ms against a limit of 215 ms).
+
+## Review of 2026-12-12 (from commit eb90b0d)
+
+Same machine (`i7-14700KF`, `RTX 4070 Ti`, Chrome, Vulkan ANGLE). Full audit of the rendering
+pipeline, 3D Cast & animation solvers, 16-minute daylight/night-sky cycle, app shell, assets,
+audio/music and performance harness.
+
+### What changed, measured
+
+| Metric (`bun run perf:check`)            | Before (`eb90b0d`) | After       | Change                                                                        |
+| ---------------------------------------- | -----------------: | ----------: | ----------------------------------------------------------------------------- |
+| `phone-cpu4x / JS ms p95` (budget 4 ms)  | **5.50 ms** (over) | **2.90 ms** | **-47.3%** (now under budget)                                                 |
+| `phone-cpu4x / JS ms per tick`           | 3.41 ms            | 1.96 ms     | -42.5%                                                                        |
+| `phone-cpu4x / first frame ms`           | 1,011 ms           | 781 ms      | -22.8% (-230 ms)                                                              |
+| `phone / JS ms per tick`                 | 0.99 ms            | 0.61 ms     | -38.6%                                                                        |
+| `phone / GPU ms per tick`                | 2.67 ms            | 1.88 ms     | -29.4%                                                                        |
+| `phone / draw calls` (busiest frame)     | 217,384 (266)      | 73,376 (95) | **-66.2%** (-64.3% peak)                                                      |
+| `phone / triangles` (busiest frame)      | 104.7M (134.2k)    | 90.6M (124.6k) | -13.5% (-7.1% peak)                                                        |
+| `phone / clears`                         | 13,142             | 11,349      | -13.6% (-1,793 redundant canvas clears)                                       |
+| `phone / texture uploads`                | 1,288              | **8**       | **-99.4%** (Octopus collapsed tentacle + boneTexture dedup + aura pre-sizing) |
+| `phone / GPU memory MB` (tracked)        | 185.3 MB           | 168.3 MB    | -17.0 MB tracked (plus ~25–35 MB untracked MSAA canvas backbuffer)            |
+| `download / first frame KB`              | 3,922 KB           | 3,202 KB    | -720 KB (0.0% of Original atlases loaded up front; `effects.mp3` unblocked)   |
+| `software / GPU ms per tick`             | 172.1 ms           | 159.7 ms    | -7.2%                                                                         |
+
+Key changes:
+
+- **3D Cast & Animation (`cast.ts`, `cast-merge.ts`, `cast-load.ts`, `cast-contour.ts`, `cast-face.ts`, `cast-aura.ts`, `cast-bean-ink.ts`, `anim/clip.ts`, `anim/bean.ts`):**
+  - Load-time rigid-part mesh merging by material (`uPartMatrices` + `uPartNormalMatrices`) with per-part edge frustum culling and hidden-part compaction (Stickman, Skeleton, Sheep, Bean).
+  - Hide inactive Stickman face marks and zero-scale animated nodes (`visible = false`), deduplicate Octopus `SkinnedMesh` `boneTexture` uploads, strip Bean's 28 unused `ink0..27` nodes/tracks in game builds, and bake `s_skeleton_run` at `steps: 1` for stepped game playback.
+  - Deduplicate contour materials, use one shared `ModelInstance` per model (eliminating mid-play `cloneInstance` / `onBeforeCompile` spikes), skip `AnimationMixer.update(0)` on held frames, eliminate double `updateMatrixWorld`, disable MSAA depth resolve/store on `castTarget` (`resolveDepthBuffer: false`), fix the `beanDeathField` melee-flight cache bypass, pre-size `CastAura` targets in `RedFormat` with symmetric Gaussian blur, and add `uCastGlowCount` / shade bounds guards.
+- **2D Renderer, Daylight & VFX (`render.ts`, `light.ts`, `light-surface.ts`, `light-render.ts`, `night-sky.ts`, `smoke.ts`, `mud.ts`, `cast-crate.ts`):**
+  - Repacked the four `atlas-1.png` gradient overlays into lossless `public/assets/overlays.webp` (14 KB, 0.87 MB VRAM), making all six 2048px Original atlases lazy-loaded (`0.0%` used in 3D).
+  - Split `worldFrameKey` from `renderFrameKey` so UI-only changes (touch Thumbstick at 60/120 Hz, `pauseOpaque` fade) re-composite the cached `worldTarget` without re-rendering the 3D world.
+  - Eliminated per-quad JS array allocations in `Batch`, right-sized the 4 `Batch` capacities and `SmokeRenderer` VBOs, removed redundant full-screen canvas clear, hoisted smoke lobe centers out of finite differences, fitted `MudSplashRenderer` composite quads to splash X-bounds in `RedFormat`, and added shader fast-paths for title screen (`menu == 1`), full night (`night == 1`), aurora (`p.y < 290`), and precomputed star-ray vectors.
+- **App Shell, Startup, Audio & End-Screen Stall (`App.tsx`, `audio.ts`, `music.ts`, `music-director.ts`):**
+  - Disabled unused MSAA/depth/stencil on the default 2D composite `<Canvas>`, dynamically imported `cast-load` (52 KB gzip off initial bundle), unblocked first paint from `effects.mp3` and 3D models, reused `wheel.flat.webp` up front, pre-decoded `ui-0.webp` and `Fredoka` after first frame to eliminate the end-screen mount hitch, stopped 20–30 Hz React re-renders on gameplay input, cached `getBoundingClientRect()`, suspended `AudioContext` when muted, and sequenced music stem decoding.
+
+### Still open / further opportunities (reviewed outside the gate)
+
+1. **Real phone GPU measurement** (`perf:run --cdp` on Android / Safari Web Inspector on iOS).
+2. **First-frame download budget (3,202 KB vs 3,072 KB, ~130 KB over):**
+   - `effects.mp3` (445 KB) no longer blocks first paint, though `perf-check.ts` counts all non-GLB/non-music fetches in `first frame KB`.
+   - `ui-0.webp` + `ui-1.webp` (1,138 KB) contain 3 unreachable swipe sprites (`s_text_swipe`, `s_hand_swipe_left`, `s_hand_swipe_right`, 501k px) and 85 unused non-digit glyphs in `font_bigscore` (234k px), and all WebPs use `-quality 92 -define webp:exact=true -define webp:alpha-quality=100` (`method=4`). Cleaning dead UI sprites/glyphs + tuning WebP flags (`q=85, alpha-q=90, method=6`) would save ~550–700 KB (well under 3 MB).
+3. **Unused deployed assets in `public/`:** `public/music/brazilian-phonk/` (907 KB) and build-only source WAVs `public/assets/audio/*.wav` (473 KB).
+4. **Safari / iOS music compatibility:** `public/music/neon-chainsaw/*.ogg` (Ogg Vorbis, 3.51 MB) is downloaded on iOS/macOS Safari where `decodeAudioData` rejects Vorbis; shipping `.m4a`/AAC alongside or instead fixes iOS music and cuts download size.
+5. **Tighter `castTarget` & actor batching:** a compact actor-sized `castTarget` (e.g. `640×640`) would save ~40–45 MB VRAM; tiled batching of non-overlapping actors would cut per-actor FBO binds/resolves by ~60–75% if real phone GPU profiling shows fill-rate pressure.
+6. **Perf harness blind spots:** `perf:check` currently covers only daytime `17:37–19:07` (never night/aurora/lanterns/fireflies), keyboard-only input (no touch Thumbstick), no end-screen/scoreboard transition, no network throttling, and `PAGE_PROBE` adds measurable JS wrapper overhead under 4x CPU throttling.

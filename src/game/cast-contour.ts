@@ -28,7 +28,7 @@ export function contourColor(fill: THREE.Color, lightness = 0.4, out = new THREE
  * Normals averaged over vertices at the same position, so a shell does not split open along hard
  * edges and UV seams. Cached on the geometry, which clones of a model share.
  */
-function contourNormals(geometry: THREE.BufferGeometry): THREE.BufferAttribute {
+export function contourNormals(geometry: THREE.BufferGeometry): THREE.BufferAttribute {
   const existing = geometry.getAttribute('contourNormal');
   if (existing) return existing as THREE.BufferAttribute;
   const pos = geometry.getAttribute('position');
@@ -87,26 +87,43 @@ export function addContour(root: THREE.Object3D, lightness = 0.4): ContourShell[
   root.traverse((o) => {
     if ((o as THREE.Mesh).isMesh && !(o as THREE.SkinnedMesh).isSkinnedMesh) meshes.push(o as THREE.Mesh);
   });
-  return meshes.map((mesh) => {
+  // Deduplicate contour materials across meshes sharing the same tint colour and clipping planes
+  // (e.g. Skeleton's 17 bone parts share 1 contour material instead of 17 distinct materials).
+  const byKey = new Map<string, { material: THREE.MeshBasicMaterial; baseColor: THREE.Color }>();
+  const shells: ContourShell[] = [];
+  for (const mesh of meshes) {
     contourNormals(mesh.geometry);
     const fill = [mesh.material].flat()[0] as THREE.MeshStandardMaterial;
     const baseColor = contourColor(fill.color ?? new THREE.Color(0xffffff), lightness);
-    const material = contourMaterial(baseColor.clone(), fill.clippingPlanes ?? null);
-    const shell = new THREE.Mesh(mesh.geometry, material);
+    const clip = fill.clippingPlanes ?? null;
+    const key = `${baseColor.getHex()}:${clip ? clip.length : 0}`;
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { material: contourMaterial(baseColor.clone(), clip), baseColor };
+      byKey.set(key, entry);
+    }
+    const shell = new THREE.Mesh(mesh.geometry, entry.material);
     shell.name = `${mesh.name}_contour`;
     shell.renderOrder = -1;
+    shell.matrixAutoUpdate = false;
+    shell.updateMatrix();
     shell.raycast = () => {};
     mesh.add(shell);
-    return { mesh: shell, material, baseColor };
-  });
+    shells.push({ mesh: shell, material: entry.material, baseColor: entry.baseColor });
+  }
+  return shells;
 }
 
 /** Match the shells to the actor's look: tinted like the fills when the actor carries a colour other than white. */
 const TINT = new THREE.Color();
 
 export function applyContourAppearance(shells: ContourShell[], color: number) {
+  if (color === 0xffffff) {
+    for (const shell of shells) shell.material.color.copy(shell.baseColor);
+    return;
+  }
+  TINT.setHex(color);
   for (const shell of shells) {
-    shell.material.color.copy(shell.baseColor);
-    if (color !== 0xffffff) shell.material.color.multiply(TINT.setHex(color));
+    shell.material.color.copy(shell.baseColor).multiply(TINT);
   }
 }

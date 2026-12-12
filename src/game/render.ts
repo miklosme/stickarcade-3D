@@ -38,6 +38,7 @@ import { STICK_REACH, stickFrameKey, type StickFrame } from './stick';
 import logo from './logo.json';
 import artManifest from './art.json';
 import uiManifest from './ui.json';
+import overlaysManifest from './overlays.json';
 
 interface ArtPage {
   file: string;
@@ -77,6 +78,10 @@ export const ui = uiManifest as {
   sprites: Record<string, ArtFrame[]>;
   fonts?: Record<string, UiFont>;
 };
+export const overlays = overlaysManifest as {
+  pages: ArtPage[];
+  sprites: Record<string, ArtFrame[]>;
+};
 /** CSS background slice metrics for drawing a packed remade UI sprite frame inside an HTML element. */
 export function uiSpriteStyle(sprite: string, frame: number, scale: number) {
   const f = ui.sprites[sprite]?.[frame];
@@ -95,19 +100,21 @@ export function uiSpriteStyle(sprite: string, frame: number, scale: number) {
     backgroundPosition: `${-f.x * sx}px ${-f.y * sy}px`,
   };
 }
-const extraPages: ArtPage[] = [...art.pages, ...ui.pages];
+const extraPages: ArtPage[] = [...art.pages, ...ui.pages, ...overlays.pages];
 const UI_PAGE_OFFSET = art.pages.length;
+const OVERLAY_PAGE_OFFSET = art.pages.length + ui.pages.length;
 
 // The batch's base textures (material 0): the Original's atlas pages, then the painted Stage's
 // layers (stage.ts), then the logo (logo.json, built by scripts/logo-build.ts). New-style 2D
-// sprite art (art.json, built by scripts/art-build.ts) and remade 2D UI art (ui.json, built by
-// scripts/ui-build.ts) are bound to separate materials of at most 16 textures each, drawn in order
-// through BufferGeometry groups so draw order is preserved.
+// sprite art (art.json, built by scripts/art-build.ts), remade 2D UI art (ui.json, built by
+// scripts/ui-build.ts), and the packed 4-overlay gradient sheet (overlays.json) are bound to
+// separate materials of at most 16 textures each, drawn in order through BufferGeometry groups.
 const LOGO_PAGE = assets.pages.length + stageNames.length;
 const TEXTURES = LOGO_PAGE + 1;
 const MAX_ART_TEXTURES = 16;
-/** The one Original atlas page loaded up front (the four overlay sprites the 3D game samples). */
-export const EAGER_ORIGINAL_PAGE = 1;
+/** No Original atlas page is loaded up front: the four overlays live on `overlays.webp`, and all
+ *  six Original 2048px pages load lazily only when 2D reference mode or Cast fallback needs them. */
+export const EAGER_ORIGINAL_PAGE = -1;
 /** Loads an Original atlas page (`assets.pages[page]`) on demand. */
 export type OriginalPageLoader = (page: number) => Promise<THREE.Texture>;
 
@@ -215,29 +222,39 @@ export class Batch {
   material: THREE.ShaderMaterial;
   private materials: THREE.ShaderMaterial[];
   mesh: THREE.Mesh;
-  capacity = 8192 * 6;
+  capacity: number;
   count = 0;
   private groupMaterial = -1;
   private groupStart = 0;
   private allGroups: THREE.GeometryGroup[] = [];
   private segmentGroups: THREE.GeometryGroup[] = [];
-  position = new Float32Array(this.capacity * 3);
-  uv = new Float32Array(this.capacity * 2);
-  page = new Float32Array(this.capacity);
-  tint = new Float32Array(this.capacity * 4);
-  constructor(textures: THREE.Texture[], onPageNeeded?: (page: number) => void) {
+  position: Float32Array;
+  uv: Float32Array;
+  page: Float32Array;
+  tint: Float32Array;
+  private posAttr: THREE.BufferAttribute;
+  private uvAttr: THREE.BufferAttribute;
+  private pageAttr: THREE.BufferAttribute;
+  private tintAttr: THREE.BufferAttribute;
+  constructor(
+    textures: THREE.Texture[],
+    onPageNeeded?: (page: number) => void,
+    options?: { maxQuads?: number; needArt?: boolean; needLit?: boolean },
+  ) {
     this.onPageNeeded = onPageNeeded;
-    for (const [name, data, itemSize] of [
-      ['position', this.position, 3],
-      ['uv', this.uv, 2],
-      ['page', this.page, 1],
-      ['tint', this.tint, 4],
-    ] as const) {
-      this.geometry.setAttribute(
-        name,
-        new THREE.BufferAttribute(data, itemSize).setUsage(THREE.DynamicDrawUsage),
-      );
-    }
+    this.capacity = (options?.maxQuads ?? 1024) * 6;
+    this.position = new Float32Array(this.capacity * 3);
+    this.uv = new Float32Array(this.capacity * 2);
+    this.page = new Float32Array(this.capacity);
+    this.tint = new Float32Array(this.capacity * 4);
+    this.posAttr = new THREE.BufferAttribute(this.position, 3).setUsage(THREE.DynamicDrawUsage);
+    this.uvAttr = new THREE.BufferAttribute(this.uv, 2).setUsage(THREE.DynamicDrawUsage);
+    this.pageAttr = new THREE.BufferAttribute(this.page, 1).setUsage(THREE.DynamicDrawUsage);
+    this.tintAttr = new THREE.BufferAttribute(this.tint, 4).setUsage(THREE.DynamicDrawUsage);
+    this.geometry.setAttribute('position', this.posAttr);
+    this.geometry.setAttribute('uv', this.uvAttr);
+    this.geometry.setAttribute('page', this.pageAttr);
+    this.geometry.setAttribute('tint', this.tintAttr);
     this.material = new THREE.ShaderMaterial({
       vertexShader,
       fragmentShader,
@@ -260,23 +277,25 @@ export class Batch {
     });
     this.materials = [this.material];
     const extraEnd = TEXTURES + extraPages.length;
-    for (let i = TEXTURES; i < Math.min(textures.length, extraEnd); i += MAX_ART_TEXTURES) {
-      const chunk = textures.slice(i, Math.min(i + MAX_ART_TEXTURES, extraEnd));
-      this.materials.push(
-        new THREE.ShaderMaterial({
-          vertexShader,
-          fragmentShader: artFragmentShader(chunk.length),
-          uniforms: { atlas: { value: chunk } },
-          transparent: true,
-          depthTest: false,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-          toneMapped: false,
-        }),
-      );
+    if (options?.needArt !== false) {
+      for (let i = TEXTURES; i < Math.min(textures.length, extraEnd); i += MAX_ART_TEXTURES) {
+        const chunk = textures.slice(i, Math.min(i + MAX_ART_TEXTURES, extraEnd));
+        this.materials.push(
+          new THREE.ShaderMaterial({
+            vertexShader,
+            fragmentShader: artFragmentShader(chunk.length),
+            uniforms: { atlas: { value: chunk } },
+            transparent: true,
+            depthTest: false,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+            toneMapped: false,
+          }),
+        );
+      }
     }
     const normals = textures.slice(extraEnd + litColourPages.length);
-    if (normals.length === normalPages.length) {
+    if (options?.needLit !== false && normals.length === normalPages.length) {
       this.litMaterial = this.materials.length;
       this.materials.push(
         new THREE.ShaderMaterial({
@@ -367,11 +386,20 @@ export class Batch {
       this.geometry.addGroup(this.groupStart, this.count - this.groupStart, this.groupMaterial);
     }
     this.geometry.setDrawRange(0, this.count);
-    for (const attr of Object.values(this.geometry.attributes)) {
-      (attr as THREE.BufferAttribute).clearUpdateRanges();
-      (attr as THREE.BufferAttribute).addUpdateRange(0, this.count * attr.itemSize);
-      attr.needsUpdate = true;
-    }
+    if (this.count === 0) return;
+    const n = this.count;
+    this.posAttr.clearUpdateRanges();
+    this.posAttr.addUpdateRange(0, n * 3);
+    this.posAttr.needsUpdate = true;
+    this.uvAttr.clearUpdateRanges();
+    this.uvAttr.addUpdateRange(0, n * 2);
+    this.uvAttr.needsUpdate = true;
+    this.pageAttr.clearUpdateRanges();
+    this.pageAttr.addUpdateRange(0, n);
+    this.pageAttr.needsUpdate = true;
+    this.tintAttr.clearUpdateRanges();
+    this.tintAttr.addUpdateRange(0, n * 4);
+    this.tintAttr.needsUpdate = true;
   }
   /** Three submits a zero-vertex draw when a material group just touches a draw range.
    * Keep only groups with actual triangles in this part of the world batch. */
@@ -401,30 +429,63 @@ export class Batch {
     if (this.count + 6 > this.capacity) throw new Error('Sprite batch capacity exceeded');
     if (region && this.onPageNeeded) this.onPageNeeded(region.page);
     this.useMaterial(region ? 0 : this.groupMaterial === -1 ? 0 : this.groupMaterial);
-    const c = Math.cos((angle * Math.PI) / 180),
-      s = Math.sin((angle * Math.PI) / 180),
-      size = assets.atlasSize;
-    const r = ((color >> 16) & 255) / 255,
-      g = ((color >> 8) & 255) / 255,
-      b = (color & 255) / 255;
-    for (const [xx, yy] of [
-      [0, 0],
-      [1, 0],
-      [0, 1],
-      [0, 1],
-      [1, 0],
-      [1, 1],
-    ]) {
-      const px = (xx! * w - ox) * sx,
-        py = (yy! * h - oy) * sy,
-        i = this.count++;
-      this.position.set([x + px * c + py * s, y - px * s + py * c, 0], i * 3);
-      this.uv.set(
-        region ? [(region.x + xx! * region.w) / size, 1 - (region.y + yy! * region.h) / size] : [0, 0],
-        i * 2,
-      );
-      this.page[i] = region?.page ?? -1;
-      this.tint.set([r, g, b, clamp(alpha, 0, 1)], i * 4);
+    const c = angle === 0 ? 1 : Math.cos((angle * Math.PI) / 180);
+    const s = angle === 0 ? 0 : Math.sin((angle * Math.PI) / 180);
+    const r = ((color >> 16) & 255) / 255;
+    const g = ((color >> 8) & 255) / 255;
+    const b = (color & 255) / 255;
+    const a = alpha < 1 ? alpha : 1;
+    const px0 = -ox * sx;
+    const px1 = (w - ox) * sx;
+    const py0 = -oy * sy;
+    const py1 = (h - oy) * sy;
+    let u0 = 0,
+      u1 = 0,
+      v0 = 0,
+      v1 = 0,
+      pg = -1;
+    if (region) {
+      const inv = 1 / assets.atlasSize;
+      u0 = region.x * inv;
+      u1 = (region.x + region.w) * inv;
+      v0 = 1 - region.y * inv;
+      v1 = 1 - (region.y + region.h) * inv;
+      pg = region.page;
+    }
+    const pos = this.position;
+    const uv = this.uv;
+    const page = this.page;
+    const tint = this.tint;
+    const base = this.count;
+    this.count = base + 6;
+    const x00 = x + px0 * c + py0 * s,
+      y00 = y - px0 * s + py0 * c;
+    const x10 = x + px1 * c + py0 * s,
+      y10 = y - px1 * s + py0 * c;
+    const x01 = x + px0 * c + py1 * s,
+      y01 = y - px0 * s + py1 * c;
+    const x11 = x + px1 * c + py1 * s,
+      y11 = y - px1 * s + py1 * c;
+    let p3 = base * 3,
+      p2 = base * 2,
+      p4 = base * 4;
+    // 0: (0,0), 1: (1,0), 2: (0,1), 3: (0,1), 4: (1,0), 5: (1,1)
+    pos[p3] = x00; pos[p3 + 1] = y00; pos[p3 + 2] = 0;
+    pos[p3 + 3] = x10; pos[p3 + 4] = y10; pos[p3 + 5] = 0;
+    pos[p3 + 6] = x01; pos[p3 + 7] = y01; pos[p3 + 8] = 0;
+    pos[p3 + 9] = x01; pos[p3 + 10] = y01; pos[p3 + 11] = 0;
+    pos[p3 + 12] = x10; pos[p3 + 13] = y10; pos[p3 + 14] = 0;
+    pos[p3 + 15] = x11; pos[p3 + 16] = y11; pos[p3 + 17] = 0;
+    uv[p2] = u0; uv[p2 + 1] = v0;
+    uv[p2 + 2] = u1; uv[p2 + 3] = v0;
+    uv[p2 + 4] = u0; uv[p2 + 5] = v1;
+    uv[p2 + 6] = u0; uv[p2 + 7] = v1;
+    uv[p2 + 8] = u1; uv[p2 + 9] = v0;
+    uv[p2 + 10] = u1; uv[p2 + 11] = v1;
+    for (let k = 0; k < 6; k++) {
+      page[base + k] = pg;
+      tint[p4] = r; tint[p4 + 1] = g; tint[p4 + 2] = b; tint[p4 + 3] = a;
+      p4 += 4;
     }
   }
   private artQuad(
@@ -445,29 +506,118 @@ export class Batch {
     const pair = this.lit && frame.lit && this.litMaterial >= 0 && !pageOffset ? TEXTURES + frame.page : -1;
     this.useMaterial(pair >= 0 ? this.litMaterial : 1 + Math.floor(absPage / MAX_ART_TEXTURES));
     const localPage = pair >= 0 ? pair : absPage % MAX_ART_TEXTURES;
-    const c = Math.cos((angle * Math.PI) / 180),
-      s = Math.sin((angle * Math.PI) / 180);
-    const r = ((color >> 16) & 255) / 255,
-      g = ((color >> 8) & 255) / 255,
-      b = (color & 255) / 255;
-    for (const [xx, yy] of [
-      [0, 0],
-      [1, 0],
-      [0, 1],
-      [0, 1],
-      [1, 0],
-      [1, 1],
-    ]) {
-      const px = (xx! * frame.dw - frame.ox) * sx,
-        py = (yy! * frame.dh - frame.oy) * sy,
-        i = this.count++;
-      this.position.set([x + px * c + py * s, y - px * s + py * c, 0], i * 3);
-      this.uv.set(
-        [(frame.x + xx! * frame.w) / pageSpec.w, 1 - (frame.y + yy! * frame.h) / pageSpec.h],
-        i * 2,
+    const c = angle === 0 ? 1 : Math.cos((angle * Math.PI) / 180);
+    const s = angle === 0 ? 0 : Math.sin((angle * Math.PI) / 180);
+    const r = ((color >> 16) & 255) / 255;
+    const g = ((color >> 8) & 255) / 255;
+    const b = (color & 255) / 255;
+    const a = alpha < 1 ? alpha : 1;
+    const px0 = -frame.ox * sx;
+    const px1 = (frame.dw - frame.ox) * sx;
+    const py0 = -frame.oy * sy;
+    const py1 = (frame.dh - frame.oy) * sy;
+    const invW = 1 / pageSpec.w;
+    const invH = 1 / pageSpec.h;
+    const u0 = frame.x * invW;
+    const u1 = (frame.x + frame.w) * invW;
+    const v0 = 1 - frame.y * invH;
+    const v1 = 1 - (frame.y + frame.h) * invH;
+    const pos = this.position;
+    const uv = this.uv;
+    const page = this.page;
+    const tint = this.tint;
+    const base = this.count;
+    this.count = base + 6;
+    const x00 = x + px0 * c + py0 * s,
+      y00 = y - px0 * s + py0 * c;
+    const x10 = x + px1 * c + py0 * s,
+      y10 = y - px1 * s + py0 * c;
+    const x01 = x + px0 * c + py1 * s,
+      y01 = y - px0 * s + py1 * c;
+    const x11 = x + px1 * c + py1 * s,
+      y11 = y - px1 * s + py1 * c;
+    const p3 = base * 3,
+      p2 = base * 2;
+    let p4 = base * 4;
+    pos[p3] = x00; pos[p3 + 1] = y00; pos[p3 + 2] = 0;
+    pos[p3 + 3] = x10; pos[p3 + 4] = y10; pos[p3 + 5] = 0;
+    pos[p3 + 6] = x01; pos[p3 + 7] = y01; pos[p3 + 8] = 0;
+    pos[p3 + 9] = x01; pos[p3 + 10] = y01; pos[p3 + 11] = 0;
+    pos[p3 + 12] = x10; pos[p3 + 13] = y10; pos[p3 + 14] = 0;
+    pos[p3 + 15] = x11; pos[p3 + 16] = y11; pos[p3 + 17] = 0;
+    uv[p2] = u0; uv[p2 + 1] = v0;
+    uv[p2 + 2] = u1; uv[p2 + 3] = v0;
+    uv[p2 + 4] = u0; uv[p2 + 5] = v1;
+    uv[p2 + 6] = u0; uv[p2 + 7] = v1;
+    uv[p2 + 8] = u1; uv[p2 + 9] = v0;
+    uv[p2 + 10] = u1; uv[p2 + 11] = v1;
+    for (let k = 0; k < 6; k++) {
+      page[base + k] = localPage;
+      tint[p4] = r; tint[p4 + 1] = g; tint[p4 + 2] = b; tint[p4 + 3] = a;
+      p4 += 4;
+    }
+  }
+  /** Draw a vertically cropped horizontal strip from `overlays.webp` (used by `s_hero_highlight`). */
+  overlayStrip(name: string, top: number, h: number, w: number, alpha: number) {
+    if (alpha <= 0 || w <= 0 || h <= 0) return;
+    const f = overlays.sprites[name]?.[0];
+    if (!f || this.original || this.materials.length <= 1) {
+      const strip = assets.sprites[name]!;
+      const frame = strip.frames[0]!;
+      this.quad(
+        { ...frame, x: frame.x + 2, w: frame.w - 4, y: frame.y + top, h },
+        0,
+        top,
+        w,
+        h,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0xffffff,
+        alpha,
       );
-      this.page[i] = localPage;
-      this.tint.set([r, g, b, clamp(alpha, 0, 1)], i * 4);
+      return;
+    }
+    if (this.count + 6 > this.capacity) throw new Error('Sprite batch capacity exceeded');
+    const absPage = f.page + OVERLAY_PAGE_OFFSET;
+    const pageSpec = extraPages[absPage]!;
+    this.useMaterial(1 + Math.floor(absPage / MAX_ART_TEXTURES));
+    const localPage = absPage % MAX_ART_TEXTURES;
+    const invW = 1 / pageSpec.w;
+    const invH = 1 / pageSpec.h;
+    const u0 = (f.x + 0.5) * invW;
+    const u1 = (f.x + f.w - 0.5) * invW;
+    const v0 = 1 - (f.y + (top / f.dh) * f.h) * invH;
+    const v1 = 1 - (f.y + ((top + h) / f.dh) * f.h) * invH;
+    const a = alpha < 1 ? alpha : 1;
+    const pos = this.position;
+    const uv = this.uv;
+    const page = this.page;
+    const tint = this.tint;
+    const base = this.count;
+    this.count = base + 6;
+    const p3 = base * 3,
+      p2 = base * 2;
+    let p4 = base * 4;
+    const y1 = top + h;
+    pos[p3] = 0; pos[p3 + 1] = top; pos[p3 + 2] = 0;
+    pos[p3 + 3] = w; pos[p3 + 4] = top; pos[p3 + 5] = 0;
+    pos[p3 + 6] = 0; pos[p3 + 7] = y1; pos[p3 + 8] = 0;
+    pos[p3 + 9] = 0; pos[p3 + 10] = y1; pos[p3 + 11] = 0;
+    pos[p3 + 12] = w; pos[p3 + 13] = top; pos[p3 + 14] = 0;
+    pos[p3 + 15] = w; pos[p3 + 16] = y1; pos[p3 + 17] = 0;
+    uv[p2] = u0; uv[p2 + 1] = v0;
+    uv[p2 + 2] = u1; uv[p2 + 3] = v0;
+    uv[p2 + 4] = u0; uv[p2 + 5] = v1;
+    uv[p2 + 6] = u0; uv[p2 + 7] = v1;
+    uv[p2 + 8] = u1; uv[p2 + 9] = v0;
+    uv[p2 + 10] = u1; uv[p2 + 11] = v1;
+    for (let k = 0; k < 6; k++) {
+      page[base + k] = localPage;
+      tint[p4] = 1; tint[p4 + 1] = 1; tint[p4 + 2] = 1; tint[p4 + 3] = a;
+      p4 += 4;
     }
   }
   sprite(
@@ -495,6 +645,12 @@ export class Batch {
           this.artQuad(f, UI_PAGE_OFFSET, x, y, sx, sy, angle, color, alpha);
           return;
         }
+      }
+      const overlayFrames = overlays.sprites[name];
+      if (overlayFrames?.length) {
+        const f = overlayFrames[Math.floor(Math.max(0, frame)) % overlayFrames.length]!;
+        this.artQuad(f, OVERLAY_PAGE_OFFSET, x, y, sx, sy, angle, color, alpha);
+        return;
       }
     }
     const s = assets.sprites[name];
@@ -758,23 +914,9 @@ function drawStageBack(b: Batch, g: Game, painted = true, sky?: Daylight) {
       // The highlight is a vertical gradient. A single strip covers the Stage,
       // with the transparent top and the part hidden behind the soil cropped out.
       const strip = assets.sprites.s_hero_highlight!;
-      const frame = strip.frames[0]!;
       const top = strip.bbox.top - 1;
       const h = GROUND + 8 - top;
-      b.quad(
-        { ...frame, x: frame.x + 2, w: frame.w - 4, y: frame.y + top, h },
-        0,
-        top,
-        g.width,
-        h,
-        0,
-        0,
-        1,
-        1,
-        0,
-        0xffffff,
-        haze,
-      );
+      b.overlayStrip('s_hero_highlight', top, h, g.width, haze);
     } else for (let i = 0; i <= g.width; i += 25) b.sprite('s_hero_highlight', 0, i, 0);
     b.stage(back.at(-1)!);
     return throughTrees;
@@ -1209,8 +1351,11 @@ export class GameRenderer {
   private warmupHandle: number | null = null;
   private disposed = false;
   private loadOriginalPage?: OriginalPageLoader;
-  private originalPages = new Set<number>([EAGER_ORIGINAL_PAGE]);
+  private originalPages = new Set<number>(EAGER_ORIGINAL_PAGE >= 0 ? [EAGER_ORIGINAL_PAGE] : []);
   private batches: Batch[];
+  private sortedActors: Actor[] = [];
+  private lastCameraRight = VIEW_WIDTH;
+  private hasWorldFrame = false;
   constructor(textures: THREE.Texture[], cast?: Promise<CastLibrary>, loadOriginalPage?: OriginalPageLoader) {
     this.camera.position.z = 10;
     this.loadOriginalPage = loadOriginalPage;
@@ -1219,15 +1364,19 @@ export class GameRenderer {
     this.shadowRenderer = new ShadowRenderer(groundTexture);
     this.mudRenderer = new MudSplashRenderer(groundTexture);
     this.treesTexture = textures[assets.pages.length + stageNames.indexOf('trees')] ?? null;
-    const lightBatch = new Batch(textures);
+    const lightBatch = new Batch(textures, undefined, { maxQuads: 64, needArt: false, needLit: false });
     this.lightRenderer = new LightRenderer(lightBatch);
-    this.worldBatch = new Batch(textures, onPageNeeded);
-    this.groundBatch = new Batch(textures, onPageNeeded);
-    this.uiBatch = new Batch(textures, onPageNeeded);
+    this.worldBatch = new Batch(textures, onPageNeeded, { maxQuads: 1024, needArt: true, needLit: true });
+    this.groundBatch = new Batch(textures, onPageNeeded, { maxQuads: 64, needArt: false, needLit: true });
+    this.uiBatch = new Batch(textures, onPageNeeded, { maxQuads: 512, needArt: true, needLit: false });
     this.batches = [this.worldBatch, this.groundBatch, this.uiBatch, lightBatch];
     this.uiBatch.useUI = true;
     this.batchScene.add(this.worldBatch.mesh);
+    this.batchScene.matrixWorldAutoUpdate = false;
+    this.batchScene.updateMatrixWorld(true);
     this.groundScene.add(this.groundBatch.mesh);
+    this.groundScene.matrixWorldAutoUpdate = false;
+    this.groundScene.updateMatrixWorld(true);
     this.displayMaterial = screenMaterial(
       `
       uniform sampler2D image;uniform float rate;varying vec2 at;
@@ -1241,6 +1390,8 @@ export class GameRenderer {
     this.displayMesh = display;
     this.uiBatch.mesh.renderOrder = 0;
     this.screen.add(display, this.uiBatch.mesh);
+    this.screen.matrixWorldAutoUpdate = false;
+    this.screen.updateMatrixWorld(true);
     if (cast) {
       this.ready = cast.then((library) => {
         if (!this.disposed) {
@@ -1255,7 +1406,7 @@ export class GameRenderer {
   }
   private requestOriginalPage(page: number) {
     if (!this.loadOriginalPage || this.disposed) return;
-    if (page < 0 || page >= assets.pages.length || this.originalPages.has(page)) return;
+    if (page < 0 || page >= TEXTURES || this.originalPages.has(page)) return;
     this.originalPages.add(page);
     const p = this.loadOriginalPage(page).then(
       (texture) => {
@@ -1275,6 +1426,8 @@ export class GameRenderer {
   }
   private requestAllOriginalPages() {
     for (let i = 0; i < assets.pages.length; i++) this.requestOriginalPage(i);
+    // 2D reference mode uses the painted `wheel.webp` (with baked hub highlight) rather than `wheel.flat.webp`.
+    this.requestOriginalPage(assets.pages.length + stageNames.indexOf('wheel'));
   }
   private planWorld(g: Game, library: CastLibrary, sky: Daylight): WorldStep[] {
     const b = this.worldBatch;
@@ -1302,7 +1455,12 @@ export class GameRenderer {
       b.sprite(g.player.sprite, g.player.frame, gx, gy, g.player.sx, 1, 0, 0xff0000, 0.5);
     }
     const aura = playerAura(g);
-    for (const e of [...g.actors].sort((a, b) => b.depth - a.depth || a.id - b.id)) {
+    const sorted = this.sortedActors;
+    sorted.length = g.actors.length;
+    for (let i = 0; i < g.actors.length; i++) sorted[i] = g.actors[i]!;
+    sorted.sort((a, b) => b.depth - a.depth || a.id - b.id);
+    for (let i = 0; i < sorted.length; i++) {
+      const e = sorted[i]!;
       if (
         e.kind === 'skull' ||
         e.kind === 'mud' ||
@@ -1367,18 +1525,34 @@ export class GameRenderer {
     // the face has timed expressions too: a scripted run of `game:shot` is watched tick by tick
     this.face = this.faceDirector.update(g);
   }
-  render(gl: THREE.WebGLRenderer, g: Game, still = false) {
+  render(gl: THREE.WebGLRenderer, g: Game, still = false, uiOnly = false) {
+    if (this.lastCameraRight !== g.width) {
+      this.lastCameraRight = g.width;
+      this.camera.right = g.width;
+      this.camera.updateProjectionMatrix();
+    }
+    const use3D = !this.sprites && !!this.cast;
+    // Fast path when only UI changed (e.g. touch Thumbstick moving at 60/120 Hz or pause fade):
+    // reuse the cached offscreen `worldTarget` and redraw only `uiBatch` over it.
+    if (uiOnly && !still && this.hasWorldFrame) {
+      this.uiBatch.original = this.sprites;
+      drawUI(this.uiBatch, g, this.hideUI, use3D, this.tutorialVariant, this.promptOpen, this.stick);
+      const prevAutoClear = gl.autoClear;
+      gl.autoClear = false;
+      gl.setRenderTarget(null);
+      gl.render(this.screen, this.camera);
+      gl.autoClear = prevAutoClear;
+      return;
+    }
+
     this.plankTracker.observe(g);
     this.face = this.faceDirector.update(g);
-    this.camera.right = g.width;
-    this.camera.updateProjectionMatrix();
     gl.getDrawingBufferSize(this.drawSize);
     if (!still && !this.sprites && this.cast) this.resolution.fit(this.drawSize, performance.now());
     if (this.worldTarget.width !== this.drawSize.x || this.worldTarget.height !== this.drawSize.y) {
       this.worldTarget.setSize(this.drawSize.x, this.drawSize.y);
     }
     if (this.sprites) this.requestAllOriginalPages();
-    const use3D = !this.sprites && !!this.cast;
     this.worldBatch.original = this.sprites;
     this.uiBatch.original = this.sprites;
     // The light system goes with the 3D Cast: the 2D reference picture has neither.
@@ -1413,7 +1587,7 @@ export class GameRenderer {
       drawWorld(this.worldBatch, g, this.hideUI);
       gl.setRenderTarget(this.worldTarget);
       gl.setClearColor(0x000000, 1);
-      gl.clear(true, true, false);
+      gl.clear(true, false, false);
       gl.render(this.batchScene, this.camera);
       // the ground goes over the Cast: its grass stands in front of their feet
       gl.render(this.groundScene, this.camera);
@@ -1422,7 +1596,7 @@ export class GameRenderer {
       const steps = this.planWorld(g, this.cast!, sky);
       gl.setRenderTarget(this.worldTarget);
       gl.setClearColor(0x000000, 1);
-      gl.clear(true, true, false);
+      gl.clear(true, false, false);
       this.castRenderer.beginFrame({
         viewX: g.viewX,
         width: g.width,
@@ -1451,10 +1625,11 @@ export class GameRenderer {
       this.shadowRenderer.render(gl, g, this.cast!, this.camera, (e) => beanDeathFlightOf(e));
       this.mudRenderer.render(gl, g, this.camera, this.worldTarget);
     }
+    this.hasWorldFrame = true;
 
+    // `displayMesh` is an opaque full-screen quad and the default canvas has no depth buffer, so
+    // clearing the canvas before blitting `worldTarget` is unnecessary.
     gl.setRenderTarget(null);
-    gl.setClearColor(0x000000, 1);
-    gl.clear(true, true, false);
     gl.render(this.screen, this.camera);
 
     gl.autoClear = prevAutoClear;
@@ -1470,6 +1645,7 @@ export class GameRenderer {
   }
   /** A restored context has lost every program: the next drawn frame starts the warm-up again. */
   private restartWarmup = () => {
+    this.hasWorldFrame = false;
     if (this.warmupHandle !== null) cancelAnimationFrame(this.warmupHandle);
     this.warmupHandle = null;
     this.warmupStarted = false;
@@ -1581,7 +1757,12 @@ export interface RenderFrameInput {
  * The player's `sx`, `sprite`, `frame` and `action` are in it because input changes them between
  * two ticks (a turn, a punch): they are not redundant with `tickCount`.
  */
-export function renderFrameKey({
+/**
+ * Key over every input that affects the offscreen world (`worldTarget`). When this matches the
+ * previous frame but `renderFrameKey` changed (e.g. touch Thumbstick movement or pause fade),
+ * `GameRenderer.render(..., uiOnly = true)` skips the 3D world pass and redraws only `uiBatch`.
+ */
+export function worldFrameKey({
   game,
   renderer,
   bufferWidth,
@@ -1592,38 +1773,12 @@ export function renderFrameKey({
   epoch = 0,
 }: RenderFrameInput): string {
   const p = game.player;
+  return `${game.tickCount}|${game.mode}|${game.started ? 1 : 0}|${game.paused ? 1 : 0}|${game.width}|${game.viewX}|${game.nextId}|${p.visible ? 1 : 0}|${p.alive ? 1 : 0}|${p.sx}|${p.sprite}|${p.frame}|${p.action}|${renderer.revision}|${renderer.hideUI ? 1 : 0}|${renderer.sprites ? 1 : 0}|${bufferWidth}|${bufferHeight}|${canvasWidth}|${canvasHeight}|${dpr}|${epoch}`;
+}
+
+export function renderFrameKey(input: RenderFrameInput): string {
+  const { game, renderer } = input;
   const latest = game.board.latest;
-  return [
-    game.tickCount,
-    game.mode,
-    game.started ? 1 : 0,
-    game.paused ? 1 : 0,
-    game.pauseOpaque,
-    game.width,
-    game.viewX,
-    game.guiVisible ? 1 : 0,
-    game.needsName ? 1 : 0,
-    game.scoreName,
-    latest ? `${latest.name}\x1f${latest.score}` : '',
-    game.board.revision,
-    game.nextId,
-    p.visible ? 1 : 0,
-    p.alive ? 1 : 0,
-    p.sx,
-    p.sprite,
-    p.frame,
-    p.action,
-    renderer.revision,
-    renderer.hideUI ? 1 : 0,
-    renderer.promptOpen ? 1 : 0,
-    renderer.sprites ? 1 : 0,
-    renderer.tutorialVariant,
-    stickFrameKey(renderer.stick ?? null),
-    bufferWidth,
-    bufferHeight,
-    canvasWidth,
-    canvasHeight,
-    dpr,
-    epoch,
-  ].join('|');
+  const latestKey = latest ? `${latest.name}\x1f${latest.score}` : '';
+  return `${worldFrameKey(input)}|${game.pauseOpaque}|${game.guiVisible ? 1 : 0}|${game.needsName ? 1 : 0}|${game.scoreName}|${latestKey}|${game.board.revision}|${renderer.promptOpen ? 1 : 0}|${renderer.tutorialVariant}|${stickFrameKey(renderer.stick ?? null)}`;
 }
